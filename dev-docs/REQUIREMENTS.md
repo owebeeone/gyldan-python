@@ -87,8 +87,26 @@ gyldan-python is gyldan for Python programs. It has two parts:
   other's class.
 - **PY-26.** A concept can be made by writing a Python class, and the two
   stay in step.
-- **PY-27.** Queries are written in terms of classes and attributes and are
-  answered by the store's own query.
+- **PY-27.** A query is written against a generated class. The query has a
+  term for each property of the class, named as the class names it.
+- **PY-37.** A condition is built from terms: with `==`, `!=`, `<`, `<=`, `>`
+  and `>=`; with named tests for a range, one of several values, having a
+  value, and having none; and, for a property with many entries, with tests
+  that an entry has a given value or a given key, and with a term for one
+  entry by its key. Conditions combine with `&`, `|` and `~`.
+- **PY-38.** Every mistake is raised while the condition is built, before
+  anything is read: a property the class does not have; a value of the wrong
+  type; a range on a reference; a condition from another class or another
+  view.
+- **PY-39.** A query runs when it is iterated, and yields objects of the
+  class. Each run answers as of the view's version when it starts. `first()`
+  gives one matching object or `None`.
+- **PY-40.** A query run inside a transaction sees what the transaction's
+  objects show: their unwritten edits are written to the store's transaction
+  before the query runs.
+- **PY-41.** The condition reaches the store as a condition tree and the
+  store evaluates it. The object layer filters nothing itself. A query with
+  no condition is the store's listing of the concept's instances.
 - **PY-28.** Folders are ordinary concepts supplied here: an instance can be
   put in a folder, taken out, and listed, and folders can hold folders.
 
@@ -168,6 +186,41 @@ class ObjectHandle:
 def instance_id(obj: object) -> str: ...
 ```
 
+Queries, module `gyldan.query`:
+
+```python
+def query(cls: type) -> "Query": ...          # cls: a class made by an ObjectHandle
+
+class Query:
+    def __getattr__(self, name: str) -> "PropertyTerm": ...   # a term for each property
+    def where(self, condition: "Condition") -> "Query": ...   # this query's condition and that one
+    def __iter__(self) -> Iterator[object]: ...               # runs the query
+    def first(self) -> object | None: ...
+
+class PropertyTerm:
+    # ==, !=, <, <=, >, >= each give a Condition
+    def between(self, lower, upper) -> "Condition": ...
+    def is_in(self, values) -> "Condition": ...
+    def exists(self) -> "Condition": ...
+    def missing(self) -> "Condition": ...
+    def contains(self, value) -> "Condition": ...             # some entry has this value
+    def has_key(self, key) -> "Condition": ...                # some entry has this key
+    def __getitem__(self, key) -> "PropertyTerm": ...         # the entry with this key
+
+class Condition:
+    # combined with &, | and ~
+    ...
+```
+
+For example:
+
+```python
+Book = handle.get_class("Book")
+q = query(Book)
+for book in q.where((q.title == "Dune") | (q.pages >= 400)):
+    print(book.title)
+```
+
 Folders, module `gyldan.folders`: `install_folders(handle)`,
 `allow_in_folders(concept)`, `add(folder, entry)`, `remove(folder, entry)`,
 `contains(folder, entry)`, `entries(folder)`, `folders_of(entry)`,
@@ -191,6 +244,9 @@ has `migrate(function)`, `run_migrations(handle, concept)`,
 - The object layer's whole suite twice: on gyldan-test-py and on the native
   module.
 - PY-23 and PY-24, by counting the calls made to the store.
+- Queries: every comparison and named test; each mistake of PY-38; a query
+  inside a transaction; and the same results on gyldan-test-py and on the
+  native module.
 - *Later.* Migrations: a chain of several, read through and converted; a
   change with no migration refused.
 
