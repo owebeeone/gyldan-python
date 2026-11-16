@@ -359,10 +359,11 @@ gyldan-python is gyldan for Python programs. It has two parts:
   entries holds when it has any entry. `between` includes both of its bounds,
   either of which may be left out, and no range holds for a property with no
   value. Numbers compare by value, exactly, across integers, floats and
-  integers of any size, as gyldan-core says for a condition: 5 equals 5.0. A
+  integers of any size, as gyldan-query says for a condition (QRY-10): 5
+  equals 5.0. A
   reference compares by the instance it names. Every test looks at the
   stored value only, whatever default the property's definition has (CORE-8
-  and CORE-44 of gyldan-core): `==` does not hold for an instance that has
+  of gyldan-core and QRY-11 of gyldan-query): `==` does not hold for an instance that has
   no value, even when the default is the value compared.
 - **PY-46.** A query on a class yields the instances of its concept and of
   every concept that extends it (CORE-40 of gyldan-core), each as an object

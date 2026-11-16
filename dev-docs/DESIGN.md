@@ -98,7 +98,8 @@ never a stored value tag; the object layer selects a concrete tag under PY-93.
 Preserve native float bits, including signed zero and NaN payloads; do not
 introduce NaN normalization. Equality used to detect edits follows core's
 stored type/content equality, not Python's mixed numeric equality. Query
-numeric comparison is the separate exact value comparison of CORE-43.
+numeric comparison is the separate exact value comparison of QRY-10 of
+gyldan-query (was CORE-43).
 Bigint conversion uses public integer/interchange operations, never a float
 or a narrowing machine integer and never CPython's private integer layout.
 
