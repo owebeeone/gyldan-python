@@ -1,500 +1,607 @@
 # gyldan-python design
 
-Status: 16 November 2026. Documentation design, including the current PY-27 and
-PY-37 through PY-41 query requirements. New API spellings below are proposals;
-the semantics in [REQUIREMENTS.md](REQUIREMENTS.md) govern them. The released
-YIDL baseline has been exercised; the Gyldan implementation has not been built.
+Status: 16 November 2026. Reconciled with the current
+[requirements](REQUIREMENTS.md). This is a documentation design, not evidence
+that the Gyldan implementation or its platform tests have run. Interface
+spellings marked proposed in the requirements remain proposals.
 
-## Responsibility, scope and dependencies
+## Responsibility and scope
 
-This repository delivers the `gyldan-python` distribution with one import root,
-`gyldan`. It owns conversion and lifetime management between Python and the
-abstract native model, plus generated object classes, queries and ordinary
-folder concepts. The native memory and shared-file databases are alternative
-providers of the same interface. It owns no storage layout, model evaluation,
-journal, recovery algorithm, file mapping or OS lock.
+The `gyldan-python` distribution has one import root, `gyldan`. Its native
+module implements gyldan-core-py's abstract classes using gyldan-core and the
+public factories of gyldan-memory and gyldan-shared. Its object layer provides
+YIDL-generated classes, transactions, queries and ordinary folder concepts.
+It owns Python conversion, object identity, caches and binding lifetimes; it
+owns no database model, file layout, journal codec, recovery algorithm or lock.
+
+This reconciliation changes only this `DESIGN.md`. Requirements, production
+code, tests, dependencies and other repositories are reference-only. Future
+implementation is bounded by PY-2: no access beneath the public core, memory
+and shared interfaces. Follow the [workspace brief](../../dev-docs/DESIGN_BRIEF.md),
+[dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md) and
+[C++ coding standards](../../dev-docs/CPP_CODING_STANDARDS.md).
 
 Production dependencies are gyldan-core-py, gyldan-core, gyldan-memory,
-gyldan-shared, released YIDL and pybind11. The Python object layer imports only
-gyldan-core-py's model interfaces, its own modules, standard-library facilities
-and the generation dependency; it never imports a native backend to operate.
-Tests additionally use gyldan-test-py and pytest. Astichi is consumed through
-YIDL's supported generated output and transitive dependency, not a replacement
-generation path maintained here.
+gyldan-shared, pybind11 and the released `yidl` package. Tests additionally use
+pytest and gyldan-test-py. Python requires 3.12 or later. The object layer
+uses core-py's public interface and runs unchanged over either provider; it
+must not import `_native` to implement model operations.
 
-An implementation agent may change this repository's Python package, native
-binding code, YIDL templates, packaging, tests and documentation when authorized
-to implement. Other repositories and external packages remain provider-owned.
-This task changes only developer documents. Follow the workspace
-[brief](../../dev-docs/DESIGN_BRIEF.md) and
-[contract record](../../dev-docs/DEPENDENCY_CONTRACTS.md) and relevant
-[shared design rationale](../../dev-docs/DESIGN_RATIONALE.md); proposed provider
-additions are handshakes, not permission to edit another repository.
+PY-100 is a strict boundary: neither layer constructs, encodes or decodes
+journal records. The native databases consume core's taut-generated record
+schema and deterministic CBOR, stream encoding version and exact bigint
+encoding. Those facts do not create a Python codec or schema dependency.
 
-Migrations PY-30 through PY-36 remain deferred. The named `gyldan.migrations`
-module may expose a clear unsupported-feature result but must not pretend to
-enforce or execute migrations. Index planning, a distributed service, another
-language binding, a separate engine plugin ABI and generated-code persistence
-inside the database are not first-build requirements.
+## Package and native boundary
 
-## Package and binding structure
+The proposed internal split keeps native imports separate from pure object
+use. These module boundaries are implementation choices, not new public APIs.
 
-| Component | Ownership |
+| Component | Responsibility |
 | --- | --- |
-| `gyldan.__init__`, `gyldan.native` | Deliberate public exports, backend factories and Python ABC adapters; native import is lazy. |
-| `gyldan._native` | One pybind11 extension exposing opaque storage/handle/instance/cursor owners and core operations. |
-| Native `conversion` / `errors` / `lifetime` headers | Checked scalar/key/condition conversion, local error boundary and operation/session ownership. |
-| Native registration translation units | Mechanical module/type registration; common algorithms remain template/header code with substitutable core facades. |
-| `gyldan.objects` and private `binding`, `transactions` | ObjectHandle, identity/view bindings, dirty object participants and commit protocol. |
-| `gyldan.generation.harvest`, `schema`, `cache` | Fixed-view definition capture, canonical input rows, validation and definition/view cache identities. |
-| Maintained generation `.yidl` resources and generated runtime artifact | Source templates, assembly and reproducibly prepared generator library. Generated application classes are never handwritten source strings. |
-| `gyldan.query` | Query/PropertyTerm/Condition facade and eager schema validation; lowering to core-py's condition values. |
-| `gyldan.folders` | Ordinary model definitions and relationship operations, with no privileged backend path. |
-| `gyldan.migrations` | Reserved import surface and explicit deferred capability only. |
+| `gyldan`, native adapter modules and `_native` | Public exports, core-py ABC implementations, memory/shared factories and pybind11 conversion. |
+| Native conversion, error and lifetime helpers | Lossless values, local exception translation, session ownership and GIL boundaries. |
+| `gyldan.objects` | ObjectHandle, per-handle classes/objects, descriptors, value caches and transaction participants. |
+| Private generation modules and maintained `.yidl` resources | Definition capture, validation, canonical generator facts, reusable generated factories and handle bindings. |
+| `gyldan.query` | Query and term construction, eager validation and condition-tree forwarding. |
+| `gyldan.folders` | Ordinary concepts and relationship operations through core-py. |
+| `gyldan.migrations` | Deferred module; no migration behavior is claimed in the first build. |
 
-`NativeStorage`, handle, instance and builder Python facades subclass the actual
-gyldan_core ABCs. Their bodies normalize arguments and forward to native tokens;
-they do not reimplement model policy. This avoids inventing duplicate Python
-value/error classes inside the extension. Importing `gyldan.objects` with
-gyldan-test-py works from the package source without building `_native`.
+Implement the actual core-py names and forms: `StorageIf`, `Handle`,
+`ConceptInstance`, `ConceptBuilder`, `HandleEnum`, `AllKeysEnum`, `PropertyValue`,
+`PropertyKey`, `Version` and `LayerChange`. The native adapter must not define
+parallel Python value/error types or silently rename the public ABCs.
 
-## Native operation map
+Every baseline call follows the table in
+[core-py's requirements](../../gyldan-core-py/dev-docs/REQUIREMENTS.md#interface).
+The following are the important bounds and differences at this layer.
 
-The [core design](../../gyldan-core/dev-docs/DESIGN.md) and
-[Python interface design](../../gyldan-core-py/dev-docs/DESIGN.md) own the model.
-The adapter implements every baseline ABC method and the required additions.
-
-| Python surface | Core/provider operation; bound |
+| Python operation | Public native meaning |
 | --- | --- |
-| `NativeStorage()` | memory factory with an injected UUID source and retained heap owner; no folder. |
-| `create`, `open`, `databases` | shared factory/list; forward access, database selection and named opening result. |
-| `get_handle(name)` | Core root lookup, once. Factories create the initial `main` root; unknown name is an error, not an implicit write. |
-| Identity/concept/name getters | Native value identity or the corresponding core lookup. Reserved built-in text aliases translate at the boundary. |
-| `get_instance` / combined concept-instance lookup | Existence/concept lookup, then optional ancestry validation, a fixed number of calls on one view. |
-| Get/set/remove and keyed equivalents | `get`, `try_get`, `set`, `remove` with the same normalized Key. Ordinary missing uses try-get only. |
-| `reading`, `entries`, `keys` | One model call for scalar+definition metadata, an ordered typed entry batch, or key enumeration respectively. |
-| `read_property_contents` | One captured-view batch for scalar/keyed data and resolved reference/default target class metadata; no follow-up target/schema lookup. |
-| Definition enumeration / ancestry | Corresponding own/all/property-definition or concept-is-a call; inheritance is resolved by the model. |
-| Store properties | Core store-property operations, without a synthetic public instance ID. |
-| Transaction operations | Begin/commit/rollback; no wrapper lock or commit-number policy. |
-| Fixed/read version/historical view | Core's atomic view capture and opaque ReadVersion; `at` uses a unit-local history coordinate. |
-| History and iterators | Core history events/cursors, including unit-qualified positions and returned event views; never compare unrelated local counters. |
-| Child/merge/close | Corresponding core operation; closing a handle differs from closing its storage session. |
-| Query/list | One `find` or `instances_of` plus cursor iteration; cursor owns the run's result view. |
+| `NativeStorage()` | `memory::Database::create`, retain that database value, then `open`; test source injection uses memory's public overload. |
+| `create`, `open`, `databases` | Shared factory/list with the chosen name or selector, access mode and segment-size option. |
+| `get_handle(name)` | `core::Storage::get_handle`; the first root request names the sole root under CORE-24. Repeated requests return the same Python root facade; another name is refused. Creation does not preselect `main`. |
+| Native identity, concept and name getters | Core-py's documented lookup or bound identity. `get_id` returns the handle label; UUIDs in `Version` and `LayerChange` remain UUID text. |
+| Single-value get | Core `reading`, then PYC-14: definition and value from one state; required missing is refused even with a default. |
+| Keyed get, set, remove and store properties | The corresponding core call with the same key. `None` selects the single slot; a missing keyed entry is not supplied by a default. |
+| `define_property`, `use_property` | The documented create/set/remove or validation/attachment sequence in PYC-3. No assumed native `define_property(spec)` or savepoint API replaces that mapping. |
+| Builder `build` | One core create-with-initial-values call, preserving supplied value order and CORE-91's all-or-nothing refusal. |
+| Transactions | Core begin/commit/rollback; handle-local numbering and provider writer ownership. |
+| Versions and history | `get_version` returns the full `Version`; `at`/`record_at` accept that vector or an own-layer number; `last_change_number` returns `LayerChange`. `iterator` visits the handle and descendants depth first; `iterator_for` follows core's history contract. |
+| Children, merge and handle close | Core calls; merge from a root/fixed/closed child or into a closed parent is refused, including the active-transaction restrictions of CORE-107. A closed handle still reads while its storage is usable. |
+| Query and concept listing | Core `find`/`instances_of` with the typed `Condition`; consume result identity, captured query view and separately stamped class metadata without follow-up identification/schema reads, under PYC-42. |
+| Outcome lookup | `Storage::transaction_outcome(handle_uuid, transaction_uuid)` with status and optional local change number unchanged. |
 
-The coordinated proposed compound methods are
-`create_instance_with_values(concept, name, ordered_assignments)` and
-`define_property(concept, spec)`. Each is one core call, applying ordinary
-create/set semantics inside a transaction savepoint; no new logical record
-kind is needed. A failed helper restores the prior staged state rather than
-leaving a partial instance or definition. Validate before drawing identities
-where possible; a failed helper exposes no drawn ID, record or instance, but
-cannot rewind an external UUID source. Exact result/error spelling remains a
-provider handshake. A number of scalar property
-sets growing with the input is not called a "fixed few". Failure fixtures
-exercise each internal staging step and verify prior transaction work remains
-intact; the wrapper does not implement savepoints itself.
+Argument validation and the fixed number of prerequisite reads are the only
+additional native work allowed by PY-3. An unbounded scalar-write loop is not
+a fixed few calls. In particular, the builder already has its one-call native
+route; there is no reason to add another provider API for it.
 
-The additive `entries(instance, property)` batch is necessary for PY-24: a
-keyed attribute cannot be loaded by enumerating keys and making one call per
-entry. It returns an ordered sequence of typed `(Key, Value)` pairs, including
-empty results, from one view; it is not a Python dict that collapses key types.
+`define_property` validates the name, type, exact boolean `required` and
+default before writing. Revision preserves the definition's UUID, removes
+the old default before changing type, and omits the new default when absent.
+`use_property` validates the existing definition's concept and mandatory
+fields before attaching it under its own name. Both operate in the caller's
+transaction. Builder reuse or a setter after build is refused; a rejected
+build leaves no part of its instance in the transaction.
 
 ## Values, keys and errors
 
-Conversion validates before entering model code. Distinguish exact bool from
-int before integer conversion. Text is Unicode scalar text: reject surrogate
-code points with the shared named invalid-text error before UTF-8 encoding;
-do not replace or silently drop them. Strings, returned values and batches
-own their data; no mapped byte view escapes to Python.
+The conversion boundary preserves PYC-20's concrete Python forms. `NUMBER`
+accepts an integer fitting signed 64 bits or a float, never a boolean;
+`BIGINT` accepts an arbitrary integer, never a boolean. PY-61 settles explicit
+`NUMBER` overflow: raise `NotAcceptable` with a reason naming `bigint`, without
+truncation or silently changing the type. Null and null reference remain
+distinct `PropertyValue` alternatives. `UNKNOWN` is a property declaration,
+never a stored value tag; the object layer selects a concrete tag under PY-93.
 
-| Value | Conversion |
+Preserve native float bits, including signed zero and NaN payloads; do not
+introduce NaN normalization. Equality used to detect edits follows core's
+stored type/content equality, not Python's mixed numeric equality. Query
+numeric comparison is the separate exact value comparison of CORE-43.
+Bigint conversion uses public integer/interchange operations, never a float
+or a narrowing machine integer and never CPython's private integer layout.
+
+Keys are `None`, arbitrary `int`, `str`, `bool` or `float`. Position and
+integer are the same kind; position 2 and integer key 2 name one entry.
+Dispatch boolean before integer. Integer, real, boolean and text keys remain
+distinct even when Python equates their contents. Float keys normalize -0 to
+0 and refuse NaN. Preserve core order: no key, booleans, integers, floats,
+then text. The boundary uses kind-aware values internally rather than a
+Python dict that would collapse `1`, `1.0` and `True`. Object map attributes
+have the separate homogeneous-key rule described below.
+
+Built-in identities are the fixed UUID text constants from core-py; no
+`__concept__`/`__property__` aliases are introduced. A malformed instance UUID
+or an unavailable change number raises `NotThere` (PY-60), not a generic
+value error. A malformed mode, value wrapper or condition shape raises
+`NotAcceptable` before model I/O. Invalid property-name input follows PYC-30.
+Native instance equality/hash use the same instance through the same handle,
+and native handles/instances have readable `repr` output.
+
+Model text and filesystem paths are different boundaries. Python `str`
+values must round-trip without loss. Native text can contain arbitrary bytes;
+the Python form for native non-UTF-8 model text is not settled by these
+requirements, and is recorded under unresolved boundaries below. Do not
+resolve it by forbidding native values. Filesystem paths explicitly preserve
+`os.fsencode` bytes under PY-59.
+
+Use core-py's six classes: `NotThere`, `NotAcceptable`, `NotAllowed`,
+`WriterBusy`, `CommitOutcomeUnknown` and `DatabaseRefused`. Preserve each
+named reason. Translate OS failures to `OSError` with the supplied system
+error number, allowing subclasses such as `PermissionError`; never turn them
+into missing-database results. `DatabaseRefused` preserves shared's file and
+journal-position context where supplied. No duplicate exception classes or
+unapproved `NativeFailure` hierarchy is introduced.
+
+Use a module-local translation boundary so unrelated extension registrations
+do not lengthen the dispatch path (PY-7). Verify behavior and dispatch counts
+under both import orders. Ordinary absence follows nonthrowing core paths on
+both sides; it does not create an exception internally. Python exceptions
+raised during argument conversion retain their identity.
+
+Loading a handle opens and maps all existing segments in its selected working
+set before returning a usable handle. The same translation boundary applies
+to that work and when a later read first reaches a segment added by another
+session or process: provider opening/mapping may allocate and throw, and its
+ordinary I/O exception propagates through storage to the pybind11 boundary as
+`OSError` under PY-18. Preserve the system cause, operation and file diagnostics
+supplied by the provider. A named damaged, missing or replaced-state refusal
+keeps its distinct classification; it is not relabelled as transient I/O.
+Generated YIDL accessors propagate the resulting Python exception unchanged.
+Translate exceptions from lazy iterator advancement and metadata/property
+access too, not just the initial query call. Failure is never successful
+exhaustion, an empty query, zero or `None`. This adds no wrapper error/result
+type and no promise that cold access cannot fail. A read/first-map failure
+alone does not make the session stale under PY-107; transaction cleanup follows
+the existing operation's rules. A segment already mapped after restart may
+still need provider first-use checksum verification. Its I/O errors and named
+damage refusals follow the same distinct translation paths. The warm access
+cost applies only after mapping and required validation have completed;
+physical mapping alone is insufficient. This does not require a blanket
+checksum scan at handle open.
+The scope is that selected handle's working set, with ancestor mapping policy
+left separate. Unrelated handles are not opened by this operation. Attaching
+a later segment does not change the identity or state of an already captured
+snapshot.
+
+## Opening, paths and session lifetime
+
+Folder factories pass a path to shared and never inspect files themselves.
+The root-handle journal stem is the database's symbolic name. With no selector,
+exactly one logical database opens; zero or several is a named refusal. The
+proposed `name`, `root_journal` and `database_id` selectors are mutually
+exclusive and retain explicit kinds. Listing preserves UUIDs, symbolic fields
+and provider diagnostics, including unavailable fields for damaged sets.
+Creation passes the name; related filenames come from the catalogue.
+Header UUID relationships determine membership, not shared prefixes.
+
+Every folder open, including an explicit selector, invokes shared's scan of
+all files for the header catalogue and file UUID-to-handle/unit inventory.
+This is not journal replay or a body audit, and opening cost may grow with
+directory size. Child journals and segments are not additional selectable
+databases. Duplicate roots claiming a database remain a conflict.
+
+Resolve relative paths against the working directory when supplied and keep
+that absolute opening recipe for `folder()` and reopen. Reject empty text
+paths as an OS error without creating anything; an empty `Path` already means
+the working directory. Preserve non-UTF-8 path bytes, and include their usable
+path representation in errors without raising a decoding error. Segment size
+is forwarded wherever segments may be made; shared/memory validate it.
+A read-only open creates no segment and ignores a supplied segment size.
+
+Opening reports `AS_FOUND`, `BROUGHT_UP_TO_DATE`, `REBUILT` or `AS_PUBLISHED`
+for the root unit and, when used, for child units. Memory reports `AS_FOUND`.
+`AS_PUBLISHED` applies to available state opened read-only or without writer
+ownership. During rebuild, normal reads, new handles and transactions needing
+the affected current state are unavailable until the final handle-local
+change is known and complete state is published. Forward `DatabaseRefused`
+with proposed reason `rebuilding`; never expose a usable partial candidate.
+Read-only checks take no locks, and healthy writable opens exclude rebuild.
+Already captured complete reads may finish; retained stale views stay readable
+as their captured state. A fresh open may refuse and be retried later.
+
+A proposed session owner tracks usable, explicitly closed and permanently
+stale states separately. Native values retained across a GIL release own
+their backing state. Validate session state after conversion too: a Python
+conversion callback may close the storage (PY-51). Never use a released handle.
+Explicit close releases all descendants and fixed handles, abandons open
+transactions through the provider and is idempotent. Memory keeps its database
+value for reopening; shared uses the original path/selection/access recipe.
+Reopen returns access to committed state with new handles; old handles stay
+refused and the root keeps its name. Generated objects reject reads and
+assignments after explicit close (PY-95).
+
+Fork detection and disposal belong to memory/shared. The wrapper adds no PID
+check, fork callback or separate rollback/close in the child. Forward both
+providers' `forked` refusals as the same `NotAllowed` reason. Every inherited
+database operation and reopen refuses; dropping inherited objects writes
+nothing and releases no parent lock. Fresh child storage is independent.
+
+For calls that may wait, validate Python inputs while holding the GIL, pin
+owning native values, release the GIL around the wait, and reacquire it before
+using Python objects or translating results. Safe ownership and cache
+synchronization are required even while the GIL is released. This does not
+settle the allowed concurrent-call policy in open decision 8. Multiple
+storages, including several over one database in one process, retain provider
+coordination and observe each other's commits.
+
+## Commit failure and outcome lookup
+
+After commit I/O failure or unknown outcome, keep existing native and Python
+objects readable and permanently stale. Retain local creations, values and
+removals over the captured provider base, including previously unread
+properties, definitions, collections and references. A warmed Python cache
+alone is insufficient. Read ownership must survive recovery and reuse of
+storage in a fresh session; retained values do not establish a committed result.
+
+Writer cleanup releases writable capabilities without discarding the retained
+read state or preventing fresh recovery. Mutation, new or completed
+transactions, new handles/fixed views and failed-instance reopen refuse with
+`NotAllowed`, proposed reason `stale_after_io_failure`. Explicit close remains
+separate. A fresh storage at the same location never rebinds or restores
+writability to old objects, including after an outcome answer. Ordinary read
+I/O failure alone does not invoke this transition.
+
+`CommitOutcomeUnknown` carries handle UUID and transaction UUID. After a fresh
+open at the original database location, lookup returns `committed`,
+`not_committed` or `unknown`, with an optional local change number only when
+committed and numbered. An unnumbered lifecycle commit has no number. A
+successful no-change API transaction is a journal rollback and therefore has
+outcome `not_committed`. Partial, damaged, unavailable or still-live evidence
+cannot be treated as non-commit; ordinary I/O errors retain their reporting.
+A copied directory with matching UUIDs is not the original runtime location.
+
+Lookup performs no retry or rollback. A retry uses a fresh transaction UUID;
+a candidate local number is reusable only after proven non-commit and when no
+intervening numbered change on that handle consumed it. Unnumbered operations
+do not consume that number. Reopening alone need not resolve uncertainty.
+
+## Versions, lineage and object identity
+
+Use full `Version` pairs for view equality and cache validity, not only the
+local change counter: an overlay's ancestor can advance independently.
+`LayerChange` names its owning layer. Never compare unrelated handles' local
+numbers. Do not invent ancestor-first history order or global query order;
+core's open decisions govern those points.
+
+Direct-parent metadata is a separate UUID list, empty at a root and containing
+one parent for a first-build child. Parents are in the same logical database
+and cycles are illegal; the root may use the database UUID. Multiple-parent
+handle input is unsupported, never truncated. Existing single-parent APIs
+remain; this deferral has no effect on concept multiple inheritance.
+
+An ObjectHandle owns a canonical object registry and its handle-bound classes.
+Lookup, query and reference access return the same object for an instance in
+that ObjectHandle until its concept definition changes (PY-79). Data-only
+commits keep the class and object. Historical handles and child handles own
+different class bindings; their objects are not instances of another handle's
+bound class. Whether repeated `at(n)` calls share one ObjectHandle remains
+open decision 2. Database membership checks must distinguish runtime instances,
+including copied folders with equal stored UUIDs; the core-py call and identity
+representation remain deferred.
+
+## Generated classes and caches
+
+Use maintained YIDL templates through the released package's supported route,
+as recorded in [YIDL feasibility](YIDL_FEASIBILITY.md). Python supplies typed
+schema facts and binds generated results; it never joins source fragments to
+make classes. The existing check establishes the route, not a complete Gyldan
+accessor implementation. First exercise one accessor, then inheritance and a
+collection over the public reference provider before widening the templates.
+
+Core's native bootstrap already contains the built-in concept/property
+instances and generator metadata (CORE-93). Generate their classes like any
+others; Python does not install a parallel bootstrap transaction. Concepts,
+property definitions, `properties` and `extends` are ordinary generated
+objects/maps. Concept multiple inheritance becomes Python class inheritance,
+including inherited attributes. Native validation still owns concept cycles
+and conflicting property definitions.
+
+Validate the complete class description before invoking YIDL: normalized
+Python identifiers, keywords, double-underscore prefixes, duplicate attribute
+names, reserved class/query names, shape/type agreement and visible concept
+targets. Explicit Python names override model names while store operations
+keep the original property names. Reserved query names such as `where` and
+`first` are refused by PY-87; an invented query escape does not waive that rule.
+Generated classes expose only concept properties publicly. Helpers such as
+`current` and `instance_id` are module functions, so those property names are
+valid (PY-91).
+
+Keep generation separate from class binding and data caching:
+
+- Canonical generator facts contain the names, Python names, shapes, types and
+  target concepts required by PY-90, with properties in name order and
+  inheritance represented consistently. Defaults and ordinary data are not
+  source-generation keys. A reference target's own definition change does
+  not regenerate the referring class.
+- One storage reuses generated source/factories for an unchanged definition.
+  Each ObjectHandle binds its own classes; a committed definition change
+  selects a new class and objects from the next lookup, reusing generated
+  source when the source-relevant facts did not change.
+- A transaction keeps classes from its starting committed schema (PY-98).
+  Pending definition edits produce no new class. A concept whose definition
+  is not yet committed cannot be instantiated through object `create`
+  (PY-86). This design does not harvest a pending query view to bypass that.
+- Generation caches are scoped to the storage and do not themselves retain
+  it or its database. Use nonowning/weak lifecycle links where needed; prove
+  release with weak-reference tests. Kept generated artifacts record source
+  hashes and tool versions and regenerate exactly (PY-94).
+
+What happens to an object retained from before its definition changed remains
+open decision 1. Generated-code persistence between processes remains open
+decision 10; in-process reuse does not require a disk code cache.
+
+For PY-26, a class declaration/decorator is a possible local API, not a chosen
+signature. It writes or checks ordinary concept/property objects in the
+caller's transaction, then binds through the same committed-definition route.
+It must not create a second schema model or generate pending-definition classes.
+
+## Attributes and transaction participants
+
+A scalar attribute uses at most one store read, including a missing value's
+default from the same state (PY-24). The future core-py reading operation maps
+to core `reading`; an extra default lookup is not allowed. Object semantics
+differ from low-level PYC-14: under PY-82 a missing attribute gives its default
+or `None`; the alternative required-value policy remains open decision 6.
+Assigning `None` removes a nonreference value and stores a null reference for
+a reference. The cold reference-class case is a capability gap described below,
+not permission to exceed the read bound.
+
+Cache committed property values and absence under the object's full view
+version. A repeat in an unchanged view reads no value again; a live version
+change invalidates entries before returning an outdated value. Fixed views
+retain valid cached values. Class metadata is not fetched again on each
+attribute read. A version check is itself a public store read; it is not
+exempt from PY-24's bound. The live-cache miss issue is recorded below.
+The additional transaction-view support needed for complete PY-97 behavior is
+explicitly deferred in the requirements; do not substitute a local scalar or
+promise transaction-cache completion before that seam exists.
+
+References resolve through the owner's ObjectHandle and its canonical registry,
+including references inside collections and null references as `None`.
+Assignment validates same-database membership and target concept/ancestry
+before retaining the value. Cross-handle assignment within one database is
+open decision 7; query operands and folder membership already require the
+same handle. Reading a stored reference whose target no longer fits is open
+decision 4. `current(obj)` is a stable, read-only committed-values facade:
+it ignores pending edits, remains valid across commit/rollback, maps references
+to their targets' corresponding facades and exposes immutable collections.
+It is not a permanently frozen `at(n)` object and does not mutate the original.
+
+Collections are one attribute loaded from one state. Outside a transaction
+lists are tuples and maps are read-only mappings; inside they are editable
+lists/dicts and in-place edits participate in the transaction. A list uses
+integer positions and no length field. A map attribute converts every key
+without loss to one declared key kind, preventing Python-equal mixed kinds
+from naming separate entries of that attribute. The storage still supports
+mixed key kinds. How the map declares its kind remains open decision 5; do
+not invent a bootstrap property or choose a default kind here.
+
+The existing key enumeration plus keyed reads can obtain a collection in one
+captured fixed view, or the transaction's own view. PY-74 requires one state,
+not a one-call collection bound. A bulk entries operation may be useful but
+is not imposed as a prerequisite or added to the public API by this design.
+The core-py key/removal/view additions remain explicitly deferred.
+
+Setters require an ObjectHandle transaction and register touched values and
+collection entries with their initial typed state. On flush, validate all
+participants and write only the net changes, removing dropped entries.
+Use core equality: replacing integer 5 by float 5.0 is a change. Keep ordering
+where supplied, especially initial values to `create`. UNKNOWN single-valued
+properties select concrete text/number/boolean tags, with wide integers as
+BIGINT; defaults still agree with their property's type. A failed type check
+leaves the transaction uncommitted.
+
+A query flush writes pending edits into the existing backend transaction,
+without committing. Retain the local overlay and track what is staged
+separately, so later edits are still committed correctly and commit I/O failure
+can retain all values. If an edit is returned to its initial value after an
+earlier query flush, staging must restore the provider's transaction state;
+final no-op detection must not leave the earlier flushed value behind.
+
+One transaction may be open per handle; independent handles may transact at
+once. Normal exit flushes and commits once; the context result contains the
+handle-local change, or the existing number for no change. Body exceptions
+and definite non-I/O refusal follow PY-89's discard/rollback rules, including
+local cleanup and reusable objects even if rollback raises. Query flushing
+may already have emitted uncommitted journal records; rollback leaves no
+committed or published effects, and recovery/replay never applies the
+rolled-back transaction as committed state. The records need not be physically
+removed. Commit I/O failure follows
+the separate retained-stale contract. Object creation returns the canonical
+object, validates all named refusals of PY-86, and a rolled-back creation is
+not committed state.
+
+## Queries
+
+`query(cls)` accepts a class made by an ObjectHandle, excluding user subclasses.
+The Query records that class, owning handle/view, cached descriptors and an
+optional condition. Its terms use property attribute names. `where` combines
+conditions with all-of and rejects nonconditions. Construction performs no
+store reads, including definition reads.
+
+| Form | Allowed shape and lowering |
 | --- | --- |
-| Explicit STRING / BOOLEAN | Exact Python str/bool to the corresponding core alternative. |
-| NUMBER integer / real | Preserve the integer-versus-binary64 tag, including core's canonical float-value identity. |
-| BIGINT | Convert sign and arbitrary magnitude without a float or machine-width intermediate. |
-| Explicit null | `PropertyValue(None, NULL)`; outer `None` still means absent. |
-| Reference / null reference | Canonical target identity or the reference-null variant; neither is explicit null. |
-| Key | Tagged none, position, arbitrary integer, text, boolean or real; real -0 normalizes, NaN is refused. |
+| `==`, `!=`, `is_in` | Single value/reference or selected entry; equals, its negation or one-of. |
+| `<`, `<=`, `>`, `>=`, `between` | Single/selected text, number, bigint or boolean; range, with inclusive `between` bounds and either bound optionally absent. No reference ranges. |
+| `exists`, `missing` | Any property or selected entry; existence or its negation. Many-entry existence means any entry. |
+| `contains` | List/map; any entry equals the supplied value. |
+| `has_key`, `term[key]` | List/map; validate its position/key, select that entry and test or compare it. |
+| `&`, `|`, `~` | Conditions only; all-of, any-of and negation. |
 
-Python integer extraction uses public integer operations such as `bit_length`
-and `to_bytes`; it must not depend on CPython's private long-object layout.
-Core's bigint interchange and text/UUID representations are adapted through
-core's public types. Huge inferred integers select BIGINT; explicitly tagged
-NUMBER outside int64 is rejected under the coordinated proposal, never
-truncated. The PYC-6 wording question remains recorded with the provider.
+Validate property, shape, operand kind, ranges, key forms and class/view
+provenance eagerly. Booleans are not numbers; NUMBER integers fit int64,
+BIGINT takes no float, list positions are integers and map keys use the stated
+scalar kinds. `None` as a comparison value is refused with guidance to
+`exists`/`missing`; omitted `between` bounds remain allowed. Reference operands
+must be objects of the same query handle and allowed target concept. Terms
+and conditions have no truth value or Python containment operation, so `and`,
+`or`, `not`, `in`, chained comparisons and bitwise operators on bare terms
+refuse rather than drop a condition.
 
-Float Value identity uses core's proposed canonical NaN payload and preserved
-signed-zero bits, unlike float-key canonicalization. Numeric query comparisons
-may compare integer/real/bigint exactly while excluding bool; converting all
-operands to double would be wrong. Built-in aliases are normalized before
-identity-bearing value/hash comparisons; ordinary text keys remain literal.
+`!=` is exactly negated equality and includes missing values. Conditions test
+stored values, not defaults; exact numeric comparison spans integer/real/bigint
+while keeping booleans separate. Reference equality compares the target
+instance. A missing value is outside every range. Forward the entire condition
+tree to the provider without Python filtering or sorting.
 
-Use one module-local pybind11 exception translator or equivalent local catch
-boundary, referencing the classes imported from `gyldan_core.errors`.
-The [pybind11 exception documentation](https://pybind11.readthedocs.io/en/stable/advanced/exceptions.html#local-vs-global-exception-translators)
-supports local translators and explains global import-order effects. No new
-Python exception class with the same name is created in `_native`.
+Each iteration starts a new run at the handle's then-current view. Flush all
+participants first when inside a transaction, then call the required core-py
+query/list operation. The provider cursor fixes the run's matching set under
+CORE-48. With no condition use the provider's listing. Preserve provider order
+(PY-96), including each derived instance once as its actual concept's class.
+Each result carries its instance UUID, actual concept UUID, captured query
+view and class/schema metadata. The native wrapper returns `ConceptInstance`
+objects bound to the requesting handle, and the object layer constructs generated objects
+without another identification or schema read, even on a cold cache. Python
+only constructs conditions, flushes pending edits and wraps provider results.
 
-Maintain an exhaustive table for model KeyError/ValueError/StateError,
-WriterBusy, CommitOutcomeUnknown, assembly refusals, damage and I/O failures,
-preserving named reason and useful structured context. Convert unexpected
-native failures to a core-py-defined NativeFailure reason instead of bare
-RuntimeError; resource-exhaustion mapping is explicitly included in that
-table. Python exceptions already raised during validation/callbacks propagate
-with their original identity. A missing value does not construct or translate
-an exception. Tests count local translator work with unrelated extension
-modules loaded in both orders; wall-clock equality is not a portable assertion.
+The provider may deduplicate a finite recursive schema graph by concept and
+reuse it across results. Identity links terminate recursive descriptions;
+ordinary result-property values are not eagerly loaded (CORE-19). Exact
+cursor/envelope names remain proposed, but the metadata capability is required
+now and applies to no-condition listing as well as filtered queries.
 
-## Ownership, close, fork and the GIL
+Matching membership and result metadata retain their captured state. Generated
+objects still come from the original ObjectHandle's canonical registry
+(PY-79) and use that handle's own classes (PY-80). No sibling facade or
+per-run rebinding changes an existing object. Later attribute reads follow
+the owning handle's existing live, fixed or transaction rules. Inside a
+transaction, provider class-construction metadata comes from the starting
+committed schema, with an explicit schema view/stamp distinct from the query
+view that includes staged values (PY-98). Materializing an uncommitted concept
+definition is refused under PY-86, and PY-81 still governs later committed
+definition changes. `first()` wraps one result or returns `None` by this route.
 
-A NativeStorage has an owning backend/session object, a monotonically replaced
-session token, its opening recipe and access mode. Handles/instances/cursors
-retain an owning reference plus the token under which they were created. Every
-entry checks that token and obtains an operation ticket before releasing the
-GIL. A strong C++ value reference pins the backend while the operation runs.
+## Folders
 
-Close marks the session closed before releasing resources, prevents new
-tickets, waits for active operations where necessary with the GIL released,
-and delegates transaction cleanup to the backend. It never commits implicitly.
-Memory close retains the heap database owner while the NativeStorage exists;
-reopen creates a fresh session over it. Shared reopen invokes the stored
-folder/identity/access recipe and reports its actual opening outcome. Old
-handles remain closed after either reopen; they are not rebound to a new
-database. A backend handle close still preserves reads as core requires.
+Folder and folder-entry definitions are ordinary concepts. Installation creates
+them only when neither is visible, returns the existing classes when both are
+present, and refuses when exactly one is visible. Allowing a concept in folders
+adds ordinary concept inheritance. Installation must use the caller's normal
+schema/transaction route, not a private native path.
 
-On platforms with `fork`, register Python's process lifecycle callbacks and
-mark all inherited sessions closed in the child. The shared provider supplies
-a fork-safe child-discard hook: inherited descriptors/locks are detached by
-their owning platform layer without releasing the parent's lock. Do not
-implement that hook by normal rollback/unlock/destructor calls in the wrapper,
-or reach into files directly. Memory sessions are also invalidated, so the
-child explicitly creates/opens its own database. Callback and active-operation
-coordination must cover a fork while another Python thread is in native code;
-the process-lock implementation's own fork handling remains provider-owned.
+Membership is by instance ID and does not own or alter an entry. An instance
+can occur once in each of several folders. Add is idempotent; removing an
+absent entry is a named error. Add, remove and allow require a transaction.
+Only an allowed entry concept is accepted, including a concept allowed through
+inheritance; both entry and folder must belong to the same handle. Reject a
+nonfolder argument. Lists and historical/child views follow ordinary property
+semantics. `walk` tracks visited IDs and returns each reachable entry once,
+including in cycles. Do not choose new order, name/path or cycle-admission
+policy beyond the current rules. Reverse membership may use a store query;
+storing a second relation remains open decision 9, not a required schema.
 
-For an operation that may wait: under the GIL validate/convert all inputs,
-obtain the operation ticket and owning native values; release the GIL around
-core execution; reacquire it before constructing Python results, translating
-errors or dropping Python references. No borrowed `py::object` is accessed
-without the GIL. Avoid holding a wrapper mutex while waiting to reacquire it.
+## Acceptance and implementation sequence
 
-The memory factory's injected production UUID source is a binding-owned
-adapter around standard-library `uuid.uuid4`. This satisfies memory's file-free
-dependency graph without importing gyldan-files. It retains the callback in
-the interpreter's session lifetime and acquires the GIL for invocation. Obtain
-IDs during transaction preparation, before durable work that runs without the
-GIL; no callback should execute while holding a lock that another thread may
-hold while waiting for the GIL. Counting sources are test-only. These lifecycle
-hooks and source injection are explicit assembly handshakes, not new filesystem
-logic here. Native subinterpreter/free-threaded qualification is not claimed
-without its own test matrix.
+Tests use pytest on Python 3.12+, and native builds run on macOS, Linux and
+Windows. Test package import/resources and a reference-only object run without
+building `_native`. Apply braced C-style control-flow and explicit conditional
+compilation boundaries from the workspace rules; inspect disabled platform
+branches with syntax-aware source checks. Exact packaging/build choices are
+implementation proposals, not reasons to change dependency build systems.
 
-## YIDL generation and definition identity
+Test-only hooks forward shared's boot source and named commit/rebuild Watch
+points; add no private event points or OS access. Native memory accepts the
+same deterministic source as test-py and must produce identical IDs and
+results, not merely isomorphic random graphs. Random timing uses a reported,
+settable seed, and process waits are bounded. Include multiple storages in
+one process and readers/writers in separate processes, with killed writers at
+provider-controlled points.
 
-The supported released route was exercised in
-[YIDL_FEASIBILITY.md](YIDL_FEASIBILITY.md). The maintained `.yidl` templates
-define class factories, accessors, reference conversion, inheritance and class
-metadata. Preparation compiles these templates to a generator runtime artifact;
-generation supplies immutable schema facts and receives executable class AST.
-Python never assembles class source by concatenating fragments. Regeneration
-checks compare the prepared artifact with its authored templates.
-
-Harvest a concept through one immutable read view, including its own and
-inherited property definitions, type/shape/required/default/reference metadata,
-stable IDs and base definition. Validate inheritance cycles, Python name
-mapping and unsupported shapes before calling YIDL. An input schema contains
-only typed facts, not user-provided Python source. Explicitly bind runtime
-bridge/base-class objects as supported captures; do not embed process addresses
-or stringify them into generated source. Outside a transaction use `fixed()`.
-Inside a transaction first flush its object edits, then capture the provider's
-immutable pending view. The proposed cursor contract supplies that capability
-through a fresh `instances_of` cursor's `result_view()` without consuming
-results; a direct `capture_read_view()` convenience can share that
-implementation if the providers agree it. Never replace this with committed
-`fixed()`: a just-created or changed concept must be harvestable from the
-transaction's schema. The token includes its transaction identity/revision.
-
-There are three separate cache identities:
-
-1. A view/definition lookup cache maps `(session, handle/view identity,
-   ReadVersion, concept ID)` to the immutable schema description.
-2. A generator cache maps a complete canonical definition fingerprint,
-   inherited definition fingerprints, template version and generator version
-   to the compiled class factory. This performs YIDL generation once per
-   definition and retains the result for its owning object runtime.
-3. A binding cache maps that factory and ObjectHandle view identity to its
-   view-bound class facade. `query(cls)` therefore has one unambiguous source
-   view even when several handles share identical schema. Factory binding does
-   not rerun YIDL or compose new source. Base facades are bound first in the
-   same originating ObjectHandle, preserving Python subclass relationships.
-   The class's origin is query-binding metadata; each instance separately owns
-   its actual read/result-view binding. Capturing a result view does not require
-   replacing the queried class with a sibling snapshot class.
-
-A scalar local change number is not a cache key for a live overlay; its parent
-can change independently. Use the provider's full opaque ReadVersion. Generated
-classes retain immutable metadata; reading an attribute never fetches the
-concept definitions again. The binding selects a compatible view when an
-object is acquired. A retained read object keeps that view; obtaining a fresh
-object through a live ObjectHandle captures a current view. Objects returned
-inside a transaction carry the transaction participant binding described below.
-
-Core owns the built-in concept/property schema and fixed identity mapping.
-Python installs optional generation metadata such as `python_name` and `shape`
-using ordinary model calls in a named schema transaction. Reserved Concept and
-Property facade names and declared fallback shapes let initial harvesting work
-before those optional fields exist. There is no need to alter core's bootstrap
-merely to teach it Python vocabulary. An explicit metadata override handles
-names unsuitable for Python syntax; keep original property-name mappings for
-store operations and a named lookup escape for attributes that collide with
-facade helpers. Do not silently remove a valid model property from the class.
-
-## Object access, editing and class-authored concepts
-
-Each wrapper binds instance ID, its generated definition and a read or active
-transaction view. Wrapper equality/identity policy includes database session,
-view and ID; expose `instance_id` for stable database identity. A reference
-attribute rebinds its target ID through the same view and class cache, never
-through another object's remembered live handle. For reference scalars/entries,
-use the coordinated `read_property_contents` envelope: typed contents and
-required/default values, the captured read token, each returned reference's
-actual target concept ID, and a finite SchemaGraph of logical concept/property
-definitions and ordinary metadata needed to build its class and ancestry.
-Cycles are represented by identity; this does not traverse arbitrary instance
-data or require generator vocabulary in core. A default reference receives
-the same metadata treatment. Pass known per-node SchemaStamp values; the
-provider validates them against its captured view using schema revision and
-identity metadata, so matching class definitions need not be returned or read
-again. A new target class can be built from the returned graph without
-another store call. Hidden `concept_of`, definition fetches or per-entry
-reads are forbidden on this getter path. Test a cold target, an actual derived
-target, cyclic reference types, a default reference and repeated cache hits.
-
-For a non-reference scalar getter, make one `try_get` call against that view. The compiled
-descriptor already knows required/default metadata at that view. Return the
-stored value, including explicit null, without further definition reads. On
-absence, either return the cached default or obtain the default through one
-additional provider read if it is represented by a referenced definition;
-never exceed PY-24's two reads. A required missing value without a default is
-a named model/object error. Collection getters use one `entries` batch, or
-`read_property_contents` when references need class metadata, and return a
-managed collection whose comparisons preserve typed Value identity.
-
-Use positional keys for list-shaped properties and explicit tagged Key values
-for map-shaped properties. Ordinary Python dict equality cannot distinguish
-integer 1, real 1.0 and bool True, and ordinary list comparison cannot detect
-the model change from integer 1 to real 1.0. Managed collections therefore
-store canonical typed entries and compare through core-py semantics. They are
-not persisted as UNKNOWN values containing arbitrary Python lists/dicts.
-
-Writes are allowed only in an ObjectHandle transaction. Setters validate
-against cached definition metadata and stage typed edits in a participant
-registry keyed by object identity and property/key. The registry records a
-stable first-touch order, creation order, pending deletions and each object's
-original typed values. Reading the edited object returns its staged value;
-unchanged values use the provider view. Schema/class changes are represented
-through ordinary concept/property instances, not a parallel wrapper schema.
-
-Flush first validates the entire pending batch, then writes changes to the
-store transaction in deterministic dependency/creation order. Emit definitions
-and newly referenced instances before dependent values. Within independent
-changes use property name and typed key order. Preserve explicit ordering
-inputs rather than relying on dictionary/set iteration. Clear a dirty entry
-only after it has been staged successfully. A partial provider-staging failure
-marks the transaction rollback-only or rolls it back under the agreed helper
-contract; the wrapper must not continue to query or commit a partial flush.
-
-The transaction context begins once, flushes before query and before commit,
-and commits once on normal exit. A body exception rolls back the active
-transaction. A definite commit failure follows the provider's aborted state.
-CommitOutcomeUnknown invalidates writable participants and poisons the session;
-do not issue rollback or retry as if that proved the commit absent. Explicit
-reopen resolves uncertainty. Read snapshots already handed to callers remain
-subject to their backend lifetime/replacement checks.
-
-For PY-26, a proposed `concept` decorator/declaration API records Python class
-annotations and explicit property descriptors as a schema declaration. `str`,
-`bool`, `float` and explicitly declared arbitrary/int64 number forms map to
-known model types; reference and keyed collection annotations carry their
-target/shape. The registrar writes ordinary concept/property instances within
-the caller's transaction, or validates that the existing definition matches.
-It then uses the same harvester/templates over the captured definition,
-including the immutable pending view when the transaction is still open. Generated metadata
-keeps the source declaration and store definition aligned; there is no second
-independent handwritten wrapper implementation. A schema change invalidates
-the affected definition cache but does not silently migrate old data. Exact
-decorator spelling and annotation helpers are local API proposals.
-
-## Queries: terms, validation and run-time view
-
-The current required public shape is `query(cls)`, immutable Query values,
-PropertyTerm attributes, and composable Condition values. A query records the
-generated facade's concept, complete cached schema, source ObjectHandle view
-identity and optional condition. `where` returns a new query combining old and
-new conditions with all-of; it does not execute or mutate the original query.
-
-Term lookup uses the class's property-name map, including inherited fields.
-Unknown fields fail immediately. Query's own methods can collide with legal
-property names such as `where` and `first`; provide the additive proposed
-escape `q.term("where")`, which looks up any schema property with the same
-validation. A property named `term` remains reachable as `q.term("term")`.
-Normal `q.title` syntax remains as required. Terms hold descriptor metadata and
-a selector; they do not fetch a value or definition from the store.
-
-| Facade expression | Core-py condition lowering |
+| Requirements | Acceptance coverage |
 | --- | --- |
-| `term == value` | Equals leaf for the term's selection. |
-| `term != value` | Negation of equals; under the core proposal this includes absent values. |
-| `<`, `<=`, `>`, `>=` | Range with one exclusive/inclusive bound. |
-| `between(lower, upper)` | Inclusive lower and upper range, after order/type validation. |
-| `is_in(values)` | Immutable one-of leaf; eagerly convert every operand. |
-| `exists()` / `missing()` | Exists leaf / its negation. |
-| `contains(value)` | Any-entry selection with equals, only for a many-entry property. |
-| `has_key(key)` | One-entry selection with exists. |
-| `term[key]` | A new term selecting one validated tagged key. |
-| `a & b`, `a | b`, `~a` | All-of, any-of and negation nodes; no Python evaluation of matches. |
+| PY-1, PY-2, PY-3, PY-100 | All current ABCs and required query support; unchanged core-py suite on native memory/shared; public-call mapping/count review; no private storage or record-codec access. Unrelated deferred-call cases join with their calls. |
+| PY-4, PY-5, PY-104 | Named create/list/select, zero/one/several behavior, full-directory scan forwarding, duplicate roots, access/opening outcomes, paused rebuild refusal and completed publication; retained reads survive. |
+| PY-6, PY-7, PY-8 | Six shared classes and exact reasons/context; OS errors separate; import-order independent translation; ordinary absence uses no exception. |
+| PY-9, PY-19, PY-50, PY-51, PY-95 | Idempotent close, abandoned transactions, all handles refused, memory/shared reopen, closed-during-conversion reads/history/writes, generated object read/write refusal. |
+| PY-10, PY-52 | All inherited storage/handle/object operations and reopen refuse forked; child disposal alters no parent bytes or locks; parent transaction still commits. |
+| PY-11, PY-68 | Other Python work proceeds during blocked native waits; owning state survives; safety checks under the concurrent-call policy once chosen. |
+| PY-12, PY-60, PY-61, PY-62 | Lossless values and keys, position/integer equivalence, distinct Python-equal key kinds, wide NUMBER refusal, malformed IDs/ranges/forms and read-before-validation checks. |
+| PY-13, PY-14, PY-15 | Three-platform pytest matrix; distribution/import/module/resource checks. |
+| PY-16, PY-53, PY-54, PY-55, PY-56 | Single-state value/default reads; every definition validation and identity-preserving revision; builder one-call creation and reuse refusal; keyed absence. |
+| PY-17, PY-18, PY-58, PY-59, PY-65 | Relative paths after chdir/reopen; empty path variants; non-UTF-8 paths; permission/mapping errors with errno and operation/file cause, including first segment access and lazy iteration; no failure-to-absence conversion or automatic read-I/O stale transition; segment sizes/read-only behavior. |
+| PY-57, PY-66, PY-67 | Forwarded boot/Watch hooks, matching deterministic IDs/random traces, bounded waits and failure seeds. |
+| PY-63, PY-64 | Reused root facade; instance equality/hash through same handle; readable repr. |
+| PY-105 | Memory and shared storages coexist; two storages of one database take turns writing and observe each other's commits. |
+| PY-20 | Entire object suite unchanged over reference and native providers, subject to explicitly deferred core-py calls. |
+| PY-21, PY-22, PY-23, PY-25, PY-26 | YIDL class generation, inheritance, one generation per source definition and class-authored concept path. |
+| PY-24, PY-97 | Scalar/default one-read bound; repeat value/absence reads cost zero while view unchanged; ancestor-version invalidation; cold-reference capability remains a release gate. |
+| PY-27, PY-37, PY-38, PY-42, PY-43, PY-44, PY-45 | Every operator/shape/type and eager mistake; zero construction reads; exact numeric/default/missing semantics; reference and scope checks. |
+| PY-39, PY-40, PY-41, PY-46, PY-96 | Iteration-time matching set, repeated runs, first/empty, all participants flushed; actual concept/captured-view/class metadata with zero follow-up identification/schema reads, including cold derived classes and recursive graphs. No eager all-property load. Preserve provider order, canonical owning objects and transaction-start classes with explicit schema stamps distinct from staged query values. |
+| PY-28, PY-47, PY-48, PY-49 | Idempotent install/add, absent removal refusal, several folders, cycles, nested/historical/child views and all target/handle checks. |
+| PY-72, PY-73 | Built-in generated concept/property objects, ordinary properties/extends maps and native bootstrap metadata. |
+| PY-79, PY-80, PY-81, PY-90, PY-92, PY-94 | Lookup/query/reference identity; per-handle bound classes and shared source; data/default/reference-target generation counts; weak lifetime and exact artifact regeneration. |
+| PY-87, PY-91 | Every class-name/shape/target validation before generation; reserved names refused; properties current and instance_id remain valid. |
+| PY-88, PY-98 | Historical read-only values/schema, transaction-start classes despite external or pending definition changes. |
+| PY-29, PY-70, PY-71, PY-86, PY-89 | Transaction scope and independent handles, one commit, result number/no-op, canonical ordered creation and all refusals; query flush followed by body exception leaves no published/committed effects after rollback or replay, permits unapplied journal records, and discards edits with reusable objects even if rollback raises. |
+| PY-82, PY-83, PY-84, PY-85, PY-93 | Missing/default/None behavior; only net typed changes written; revert after query flush; invalid scalar/collection entries; UNKNOWN concrete tags. |
+| PY-74, PY-75, PY-99 | Tuple/read-only map versus mutable list/dict, one-state collections, in-place diffs/removals, no length, homogeneous lossless map keys once key metadata is chosen. |
+| PY-76, PY-77, PY-78 | Same-view canonical reference target, null/collection references, immediate assignment checks and stable committed-values facade. |
+| PY-103 | Full versions and local change numbers; direct-parent lists versus ancestor vectors; root/database UUID equality; no multiple-parent handle API. |
+| PY-106 | Error attempt UUIDs, three outcomes, optional numbered/unnumbered result, same-location lookup, evidence limits and new-UUID retry. |
+| PY-107 | Retained uncached/local stale reads across fresh recovery/allocation; every stale mutation/open/transaction refusal; explicit close distinct. |
+| PY-30, PY-31, PY-32, PY-33, PY-34, PY-35, PY-36, PY-101, PY-102 | Deferred migration contracts retained as future work, including historical immutability and caller-owned transaction boundaries; no first-build enforcement claim. |
 
-Each condition carries its concept-definition and source-view identity.
-Combining conditions or passing one to `where` requires those identities to
-match, even if two classes have fields with identical names. Validate value
-types, scalar/many-entry operators, keys, bound order and unsupported reference
-ranges while building the condition, entirely from cached metadata. Numeric
-query operands use exact numeric-family semantics; booleans are separate.
-An operand of another PropertyTerm is not a value. Condition truth conversion
-raises a named misuse error so Python `and`, `or`, chained comparisons and
-accidental `if condition` cannot silently choose a branch. All these failures
-occur before store reads, including schema reads (PY-38).
+Implement and check baseline adapters and the required query/list result
+support, then lifecycle/shared opening and deterministic reference comparison.
+Integrate one YIDL accessor, inheritance and collection before expanding
+generation. Coordinate the remaining core-py additions before claiming the
+complete object/query/folder suite.
+The end-to-end flow names a root through `get_handle`, defines and commits a
+concept, creates/edits/query objects, uses folders and history, merges a child,
+and closes/reopens shared storage. Run corresponding object operations over
+test-py and both native backends. Completion requires evidence for every
+applicable row; document authoring is not a passed runtime suite.
 
-Each call to `iter(query)` is a new run. For a live ObjectHandle it uses the
-view current at that run's start; an explicitly historical ObjectHandle stays
-at its fixed view. Inside a transaction, first flush all dirty objects sharing
-that transaction context, not just objects previously reached by this query.
-Then call provider `find` with the lowered tree, or `instances_of` for no
-condition. That call captures the run-start view once. Never call committed-only
-`fixed()` to capture an active transaction's pending writes.
+## Deferred work and unresolved boundaries
 
-The cursor owns a read-only `result_view()` containing the complete base plus
-the captured transaction overlay, schema and creations at its revision. Bind
-each yielded object to that view through its per-instance binding while
-retaining the queried facade class. A derived instance uses the matching
-derived facade whose base is that queried class; `isinstance(result, cls)` is
-always true. Do not make a sibling snapshot facade merely to hold the result
-view. Later
-transaction edits, commit or rollback do not change its matches or object
-reads. The ephemeral view token contains transaction identity/revision and
-cannot be passed to durable historical `at`. Iteration forwards IDs and wraps
-objects; it filters none. `first()` starts one run, consumes one result or end,
-then closes the cursor. Reiterating the Query can observe newer live state.
+Query/listing, conditions and result support are required now at the C++,
+core-py and object layers. Core `instances_of` and `find` are the native
+entry points, with `Condition` carrying the typed tree. Their result contract
+includes instance/concept identity, captured query view, the appropriate
+schema view/stamp and sufficient class metadata for wrapping without extra
+identification/schema reads. Exact new Python and envelope spellings remain
+proposals. This approved query capability is separate from optional indexing
+and unrelated deferred calls.
 
-A schema change after a class/condition was built is a run-time concurrency
-event, not a missed eager validation. Before returning incompatible objects,
-the run validates the captured definition identity; if changed incompatibly,
-raise the named schema-changed state and require a fresh class/query. This
-guard is not per-row filtering or per-attribute schema lookup. Exact query
-error names and the view-bound class-factory escape are local proposals to be
-covered by the shared query fixtures.
+Core-py's remaining additions cover keys, ancestry, transaction state, keyed
+removal, runtime database membership and one-state value/required/default
+reading. Conformance helpers and transaction-view cache support join with
+their calls.
+PYC-37's outcome lookup is already required and is not deferred. Migrations
+PY-30 through PY-36, PY-101/PY-102, multiple-parent handles and additional object
+inspection functions remain deferred. Query metadata is now required;
+general scalar contents envelopes, savepoints or bulk collection-entry methods
+are not added to the public API by that decision.
 
-## Folders and the end-to-end path
+All current open decisions remain open: old-definition objects, repeated
+historical views, newly invalid stored references, map key declaration/default,
+missing required object attributes, cross-handle reference assignment, allowed
+thread concurrency, additional folder policies and persistent generated-code
+caching. The stale-object choice is settled, not an open decision. Core's
+history inter-layer order and listing/query order are also not chosen here.
 
-`install_folders` idempotently creates ordinary folder/entry concepts and
-relationship definitions, validating an existing incompatible definition
-instead of overwriting it. `allow_in_folders` attaches the ordinary capability
-schema. Membership is a keyed reference relation; `add` and `remove` run in the
-caller's transaction and update both directions together where reverse lookup
-is stored. Repeated add/remove are deterministic no-ops when already satisfied.
-`contains` uses a keyed read, `entries` a typed batch, and `folders_of` the
-reverse relation or a store query. `walk` pins one view, tracks visited IDs and
-does not recurse forever on cycles. Cycle/duplicate traversal policy is local
-and tested; folders never invoke native-only methods.
+The following are actual contract boundaries to resolve, not implementation
+preferences or authorization for changes to dependencies:
 
-The complete acceptance flow is: construct memory or shared NativeStorage;
-look up `main`; define a concept through a Python declaration/ordinary model
-transaction; obtain its generated facade; create and edit objects in an object
-transaction; query with typed terms; install/use folders; capture a historical
-view; create/merge a child; close/reopen shared storage and observe committed
-data. Run the same object/query/folder operations over MemoryStorage from
-gyldan-test-py without importing `_native`. Shared-only reopen, reader/crash
-and read-only repair behavior is forwarded from its assembly, not simulated
-by the object layer.
-
-## Packaging, tests and acceptance
-
-Use one extension wheel containing the Python modules and template/runtime
-resources. A proposed CMake plus Python wheel backend builds `_native` against
-the public C++ targets; choose and verify its exact backend in implementation.
-Do not infer a requirement to change provider build systems before a small
-consumer build proves their supported route insufficient. Keep template
-resources accessible through package-resource APIs, not working-directory
-paths. Test both wheel installation and source-only object tests on Python
-3.12+; qualify concrete Python/pybind11/YIDL versions in the release matrix.
-
-Native build/source checks enforce semantic quantity boundaries, braced
-control flow and no project preprocessor conditionals. Platform selections
-are build-selected files/headers; inspect every platform source with the
-syntax-aware checker even when not compiled locally. Run actual native suites
-on macOS, Linux and Windows; the YIDL check on this host is not that matrix.
-
-| Requirements | Design coverage | Acceptance check |
-| --- | --- | --- |
-| PY-1, PY-2, PY-3 | ABC adapters and operation map | Bind all abstractions; unchanged core-py suite on native memory/shared; dependency audit and call-count spies including compound helpers. |
-| PY-4, PY-5 | Factories/opening | Memory, create, existing open, read-only, zero/one/several identities and all opening outcomes. |
-| PY-6, PY-7 | Local error boundary | Every domain/refusal/fault reason maps to shared class; unrelated extension import permutations have identical results and local dispatch counts. |
-| PY-8 | Nonthrowing absence | C++ and Python exception counters stay zero on missing; explicit null/null reference remain stored values. |
-| PY-9 | Session tokens | Close during operation, close/reopen, stale handle/cursor, retained memory owner and shared reopening tests. |
-| PY-10 | Fork lifecycle | Child inherited sessions refuse; child fresh open succeeds; parent lock/data remain valid, including fork with an active writer. |
-| PY-11 | Operation tickets and GIL boundary | A Python thread progresses while a controllably blocked native commit waits; exceptions/lifetime cleanup reacquire correctly. |
-| PY-12 | Lossless typed conversion | Huge integers, boundaries, floats/signed zero/NaN, Unicode, bool, null, references and typed keys round-trip on all backends. |
-| PY-13, PY-14, PY-15 | Build/package plan | pytest native matrix on three systems; wheel/resource/import checks; source-only object tests import without native build. |
-| PY-20 | Object-layer dependency boundary | Identical complete object suite with reference/native providers; forbid native imports during reference run. |
-| PY-21, PY-22, PY-23 | Harvest/templates/caches | Generated attributes/inheritance bind through public API; generator invocation count once per definition; cache invalidation includes ancestor schema and overlay read token. |
-| PY-24 | Scalar/contents/entries read paths | Counting provider asserts one read per scalar/keyed/reference attribute and at most two on default; cold/derived/default references need no follow-up lookup and cache hits do not reread definitions. |
-| PY-25, PY-26 | Inheritance and declaration registration | Base/derived Python relationships, inherited fields, class-to-concept round trip, conflict detection and transactional failure. |
-| PY-27, PY-37 | Terms and lowering | Every comparison/named operator/combiner maps to expected typed condition tree, including property-name collisions and keyed distinctions. |
-| PY-38 | Eager validation | For each unknown field/type/reference-range/cross-class/cross-view error, provider read counter is zero; condition bool misuse fails. |
-| PY-39 | Iteration-time capture | Build then commit then iterate; repeat iteration; fixed views; first empty/nonempty; yielded objects retain run view while writer advances. |
-| PY-40 | Dirty participant flush | Edit existing/new/keyed objects without flushing, query sees them; next mutation cannot alter old cursor results; flush fault never executes a partial query. |
-| PY-41 | Store evaluation | Spy verifies find/list receives complete tree; backend result IDs pass through without wrapper filtering; scan backend and native agree. |
-| PY-28 | Ordinary folder schemas | Add/remove/list/reverse/nested/walk and cycle checks on both providers with no native privilege. |
-| PY-30, PY-31, PY-32, PY-33, PY-34, PY-35, PY-36 | Deferred migrations | First-build tests assert no claimed automatic migration behavior; future implementation requires its own design/acceptance. |
-
-Differential random traces compare values, keys, histories, query results and
-error class/reason across reference, native memory and native shared storage.
-Use logical identity labels when independently random UUID sources differ;
-do not require identical random draws. Real-process tests include readers
-beside a writer, killed writer, same-unit writer refusal and independent-unit
-writers. The shared repository owns crash truth; this suite proves the Python
-surface preserves it. Correctness and API-call counts are the acceptance
-criteria; no unverified benchmark ratio is a pass bar.
-
-## Implementation order and remaining handshakes
-
-1. Freeze core-py additions/error vectors, native factory ownership, compound
-   helper semantics and contents/entries/cursor result-view seams with providers.
-2. Implement value/key/condition conversion and native memory adapters; run
-   all core-py semantic tests before adding object generation.
-3. Implement session/GIL/error/fork handling and shared factories; run lifecycle,
-   import-order, process and wheel tests on each target.
-4. Build one maintained YIDL scalar accessor over test-py using the verified
-   released route, then inheritance, references and typed keyed attributes.
-   Add cache and call-count tests before broadening templates.
-5. Implement participants/flush and class-declaration registration; test failures,
-   commit uncertainty and view lifetime before query support depends on them.
-6. Implement Query/PropertyTerm eager validation and lowering, then iteration,
-   transaction flush and result-view bindings. Execute all PY-37..41 fixtures
-   unchanged against reference and native providers.
-7. Add folders through ordinary schemas and run the complete end-to-end flow.
-
-Completion requires every first-build row above to have evidence, all model
-ABCs implemented, no private provider access, no ordinary-absence exceptions,
-lossless values, reproducible YIDL generation and the full object/query suite
-on both native backends and the reference. Migrations remain explicitly absent.
-
-Provider handshakes have bounded owners: core/core-py own typed values, numeric
-ambiguity, compound helpers, property contents/entries and query result views; memory/shared
-own session construction and child-fork disposal; shared owns read-only recovery
-and durable-opening constraints; this repository owns facade binding, error
-translation and generation. The workspace's sealing/recovery gates remain
-native integration gates, not reasons to postpone the pure object/reference
-path or to change an external dependency.
-
+- **Live-cache read count.** Checking `get_version()` and then calling
+  `reading()` on a cache miss uses two public store reads and can cross a
+  concurrent commit. Core's `PropertyReading` does not itself give the
+  captured version needed to validate or update a live cache. Metadata checks
+  are not a hidden exception to PY-24. A one-call route satisfying both
+  PY-24 and PY-97 still needs agreement; a fixed-view cache alone does not
+  establish the live-handle case.
+- **Cold reference getter cost.** Core `reading` returns value, required and
+  default, not the actual referenced instance's concept or missing class
+  definition. A cold reference to a derived concept therefore needs
+  `concept_of` and possibly schema reads under the current calls, exceeding
+  PY-24 if those occur within its getter. Warm canonical objects/classes avoid
+  those extra reads, but do not prove the cold case. The one-read requirement
+  stands; a bounded agreed route or requirement clarification is needed.
+  Collections do not share this scalar one-call bound.
+- **Native byte text.** Native text permits non-UTF-8 bytes, while the Python
+  interface returns `str`. The conversion/error policy for such model values
+  is unspecified; do not claim an all-native-value bijection, narrow core's
+  text domain or confuse this with PY-59's already specified path behavior.

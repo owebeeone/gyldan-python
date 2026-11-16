@@ -52,31 +52,57 @@ gyldan-python is gyldan for Python programs. It has two parts:
   under Interface.
 - **PY-4.** A database is made in memory, created in a folder, or opened from
   a folder, to read and write or to read only. A folder that holds several
-  databases is opened by naming one.
+  databases is opened by naming one through its root-handle journal's
+  filename or stem. With no selector, exactly one logical database is opened;
+  none or several is a named refusal, never a first-found choice. The stem
+  is the database's symbolic name. Creation passes that name to gyldan-shared
+  and listing returns names, root-journal filenames and database UUIDs.
+  Related files use the same stem with distinguishing suffixes under the
+  catalogue's convention; the wrapper does not derive membership from names
+  or construct those filenames itself. Headers remain authoritative.
+  Every folder open, including an explicitly selected database, uses
+  gyldan-shared's scan of all files for the header catalogue and file
+  UUID-to-handle/unit inventory (PYC-11). This is not journal replay or a
+  full file-body audit, and opening cost may grow with directory size.
 - **PY-5.** Opening says what it did, in the four terms of gyldan-shared
   (SHR-46): opened as found, brought up to date, rebuilt, or opened as last
-  published. The last is what an open to read only gives, and an open to
-  read and write that did not take the writer's lock. It is said for the
+  published. For available, non-rebuilding state, the last is what an open
+  to read only gives, and an open to read and write that did not take the
+  writer's lock. It is said for the
   root's unit when the storage is opened, and for a child's unit once a call
   through a handle of it has opened that unit. A storage in memory says
   opened as found.
+  While a unit is being rebuilt, its affected current state is unavailable
+  for normal reads and new transactions until the rebuild completes and
+  its final handle-local change number is known and published. The provider
+  refuses unavailable operations with `DatabaseRefused`, proposed reason
+  `rebuilding` (PYC-41). Read-only availability checks take no locks, and
+  healthy writable opens exclude rebuild. A fresh open can be refused and
+  retried later; it never returns a usable handle onto half-built state.
+  A read already holding a complete immutable view may finish that view.
+  Retained stale views under PY-107 remain readable as their captured state.
 - **PY-6.** Every error of gyldan-core, gyldan-memory and gyldan-shared
   reaches Python as a class with a named reason. An error of gyldan-core is
   raised as one of the first five of gyldan-core-py's six classes (PYC-29):
   not there, not acceptable, not allowed in the present state, writer busy,
   and commit outcome unknown. The sixth is database refused (PY-104). No
   error reaches Python as a bare runtime error.
+  An uncertain-commit error preserves the handle UUID and transaction UUID
+  of the attempt, as required by PYC-29 and PYC-37.
 - **PY-104.** A database that gyldan-shared refuses to make or open as asked
   is raised as the `DatabaseRefused` of gyldan-core-py (PYC-29), with
   gyldan-shared's named reason and, where it gives them, the file and the
   place in a journal that the refusal is about. This module defines no
-  class of its own for it.
+  class of its own for it. The same translation applies when a later read
+  or transaction start is refused because its current state is being
+  rebuilt; the proposed reason remains `rebuilding` (PY-5).
 - **PY-7.** Turning a C++ error into a Python one is registered so that it
   costs the same whatever other native modules the program has loaded.
 - **PY-8.** A read of a value that is not there goes through a call that
   raises nothing on either side.
 - **PY-9.** A storage can be closed and opened again. Using a closed storage
-  or a handle of one is refused by name.
+  or a handle of one is refused by name. Stale state after commit I/O failure
+  is distinct from explicit close (PY-107).
 - **PY-10.** A storage opened before a `fork` is unusable in the child,
   whether its database is in memory or in a folder. Every call there that
   reads or changes the database through it, through a handle of it or through
@@ -151,7 +177,12 @@ gyldan-python is gyldan for Python programs. It has two parts:
   gyldan-core-py: `get_version` gives a `Version`, `at` takes a `Version` or
   a change number of the handle's own layer, and `last_change_number` gives
   a `LayerChange`, which names the handle whose layer holds the change
-  (PYC-34 to PYC-36).
+  (PYC-34 to PYC-36). Direct-parent handle metadata is a separate UUID list:
+  empty for a root and one parent for a first-build child, in the same
+  logical database, with cycles illegal (PYC-40). A root handle may use the
+  logical database UUID. This does not change the single-parent creation
+  and merge APIs or authorize multiple-parent handle inheritance. A
+  multiple-parent list is unsupported, never reduced to its first entry.
 - **PY-61.** An integer that does not fit 64 bits, given with the type
   `number`, is refused as not acceptable, and the error names `bigint`. It is
   never wrapped and never silently stored as a `bigint`.
@@ -197,6 +228,8 @@ gyldan-python is gyldan for Python programs. It has two parts:
   its database while it is closed, as the value gyldan-memory gives for one
   (MEM-11), and reopening opens a new storage over that same database. A
   storage in a folder opens the folder's database again.
+  A storage instance made stale by commit I/O failure cannot be reopened;
+  a caller creates a fresh storage by `open` at the same location (PY-107).
 - **PY-51.** A storage closed by Python code that a call runs while it
   converts its arguments makes that call refuse by name, as PY-9 says. No
   call uses a handle after its storage has been closed.
@@ -287,9 +320,19 @@ gyldan-python is gyldan for Python programs. It has two parts:
   same transaction is committed with the rest, and a transaction that fails
   leaves nothing of what the query saw.
 - **PY-41.** The condition reaches the store as a condition tree and the
-  store evaluates it. The object layer filters nothing itself. A query with
-  no condition is the store's listing of the concept's instances. Both go
-  through calls gyldan-core-py has yet to add (see Deferred).
+  store evaluates it. The object layer filters and sorts nothing itself.
+  A query with no condition is the store's listing of the concept's
+  instances. Query and listing support, the condition representation and
+  their result support are required now in the C++ provider and core-py
+  interface (PYC-42); they are not deferred additions. Each result supplies its
+  instance UUID, actual concept UUID, captured query view and the schema/class
+  metadata needed for the native wrapper to return a `ConceptInstance`
+  bound to the requesting handle
+  and for the object layer to construct its generated object without
+  follow-up identification or schema reads. The provider may share and
+  deduplicate a finite recursive schema graph across results. This does not
+  eagerly load every ordinary property value (CORE-19). Exact new interface
+  spellings remain proposed.
 - **PY-42.** A term and a condition have no truth value and cannot be tested
   with `in`. Python's `and`, `or`, `not`, `in` and a chained comparison such
   as `0 < t < 5`, each of which would silently drop part of a condition, are
@@ -323,7 +366,18 @@ gyldan-python is gyldan for Python programs. It has two parts:
   no value, even when the default is the value compared.
 - **PY-46.** A query on a class yields the instances of its concept and of
   every concept that extends it (CORE-40 of gyldan-core), each as an object
-  of the class of its own concept.
+  of the class of its own concept. Actual concept identity and the needed
+  class metadata come from the query/list result (PY-41), including on a
+  cold cache; wrapping makes no further identification or schema read.
+  Matching membership and result metadata stay captured, but objects come
+  from the original ObjectHandle's canonical registry (PY-79), with its
+  own classes (PY-80). They are not replaced by per-query objects or rebound
+  to a new handle, and later attribute reads follow that owning handle's
+  existing rules. Inside a transaction, class-construction metadata uses
+  the starting committed schema (PY-98), with an explicit schema view or
+  stamp distinct from the query view containing staged values. Object
+  materialization from an uncommitted concept definition is refused as in
+  PY-86. The definition-change rule of PY-81 is unchanged.
 - **PY-96.** A query yields its objects in the order the store gives the
   instances. The object layer sorts nothing.
 - **PY-28.** Folders are ordinary concepts supplied here: an instance can be
@@ -431,12 +485,45 @@ gyldan-python is gyldan for Python programs. It has two parts:
   committed, holds the change number of the commit, a number of the handle's
   own layer (PY-103). When the transaction changed nothing it holds the
   number the handle already had (CORE-11 of gyldan-core).
-- **PY-89.** When a block ends with an exception, or its commit is refused,
-  every edit is discarded, the store's transaction is rolled back, and
-  nothing reaches the store or its journal; the exception goes on to the
-  caller. The objects discard their edits even when the store's rollback
-  itself raises, and are usable in the next transaction. A commit whose
-  outcome is not known is open decision 3.
+- **PY-106.** The storage exposes gyldan-core-py's per-handle transaction
+  outcome lookup (PYC-37). After an uncertain commit, the caller opens a fresh
+  storage at the same location and asks with the handle and transaction
+  UUIDs from the error. The wrapper preserves `committed`, `not_committed`
+  or `unknown` and the optional handle-local change number. It never turns
+  missing or insufficient evidence into non-commit, treats reopening alone as proof of
+  an outcome, or retries automatically. A retry uses a new transaction UUID;
+  it can reuse a local change number only after proven non-commit and with
+  no intervening numbered change consuming that number on the handle
+  (PYC-38). Provider I/O errors keep their normal reporting. A successful
+  no-change operation has journal outcome `not_committed` (CORE-78).
+- **PY-107.** After commit I/O failure or an unknown commit outcome, existing
+  API objects are retained as stale and remain readable with their local
+  creations, edits and removals. Reads include previously unread properties,
+  collections and references, using a retained C++ provider view plus the local changes;
+  concept instances in that provider share the stale-readable contract,
+  and warming the Python cache is not a prerequisite. Their values do not
+  assert that the attempt committed or refresh to later state. Mutation,
+  starting or completing transactions, opening another handle or fixed view,
+  and reopening through the failed storage session are refused as
+  `NotAllowed`, with a named stale-state reason proposed as
+  `stale_after_io_failure`. A fresh
+  storage opened at the same location is separate: it never restores
+  writability to the old objects or silently moves them to its view. Writer
+  cleanup preserves their read ownership while permitting fresh recovery.
+  Explicit close still follows PY-9, PY-19 and PY-50. An arbitrary read I/O error does
+  not by itself invoke this commit-failure rule.
+- **PY-89.** When a block ends with a body exception, or its commit is
+  definitely refused without an I/O failure, every edit is discarded, the
+  store's transaction is rolled back, and the transaction has no committed
+  or published effects; the exception goes on to the caller. Pending edits
+  may already have been flushed as uncommitted journal records, for example
+  before a query. Those records may remain, but recovery and replay never
+  apply a rolled-back transaction as committed state. The objects discard
+  their edits even when the store's rollback
+  itself raises, and are usable in the next transaction. Commit I/O failure
+  and an unknown commit outcome instead follow PY-107: the objects retain
+  their edits and become stale, with no automatic rollback or discard.
+  Their eventual journal outcome is queried through PY-106.
 - **PY-86.** `create` takes the concept by name or as its object, and the
   initial values by attribute name, which it writes in the order given. It
   needs an open transaction, and returns the object that a lookup of the new
@@ -444,8 +531,10 @@ gyldan-python is gyldan for Python programs. It has two parts:
   concept created without a name; an object that is not a concept; a concept
   name the handle does not see; and a concept whose definition is not yet
   committed. A second concept with a name the handle already sees is refused
-  as the store refuses it. An instance created in a transaction that fails
-  does not exist.
+  as the store refuses it. An instance created in a transaction that is
+  rolled back or definitely rejected does not exist in committed state.
+  Its retained API object after commit I/O failure is governed by PY-107;
+  reading its local values does not establish committed existence.
 - **PY-82.** An attribute whose property has no value reads as the property's
   default, or as `None` when there is none. Assigning `None` removes the
   value; to a reference it stores a reference to nothing.
@@ -537,7 +626,7 @@ class Opened(Enum):                           # PY-5; the four results of gyldan
     AS_FOUND = "as_found"
     BROUGHT_UP_TO_DATE = "brought_up_to_date"
     REBUILT = "rebuilt"
-    AS_PUBLISHED = "as_published"             # read only, or the lock was not taken
+    AS_PUBLISHED = "as_published"             # available, non-rebuilding state; read only, or the lock was not taken
 
 
 # PY-104: the error raised is gyldan_core.DatabaseRefused. As this module raises it, it has
@@ -547,20 +636,36 @@ class Opened(Enum):                           # PY-5; the four results of gyldan
 #                                # JournalPosition, opaque to the caller
 
 
+class DatabaseProblem:                       # proposed immutable listing diagnostic
+    reason: str                             # shared's named catalogue problem
+    files: tuple[str, ...]                   # affected file UUIDs
+    names: tuple[str, ...]                   # affected filenames
+
+class DatabaseInfo:                          # proposed immutable listing value; PY-4
+    name: str | None                        # root-handle journal's stem, if established
+    root_journal: str | None                # its filename, if established
+    database_id: str                        # persisted database UUID
+    problems: tuple[DatabaseProblem, ...]    # shared's observations, preserved
+
 class NativeStorage(StorageIf):               # implements gyldan_core.StorageIf
     def __init__(self, *, segment_size: int | None = None) -> None: ...   # a database in memory
 
     @classmethod
-    def create(cls, folder: PathLike, *, segment_size: int | None = None) -> "NativeStorage": ...
+    def create(cls, folder: PathLike, name: str, *,
+               segment_size: int | None = None) -> "NativeStorage": ...
 
     @classmethod
     def open(cls, folder: PathLike, database_id: str | None = None, *,
-             read_only: bool = False, segment_size: int | None = None) -> "NativeStorage": ...
+             name: str | None = None, root_journal: str | None = None,
+             read_only: bool = False,
+             segment_size: int | None = None) -> "NativeStorage": ...
 
     @staticmethod
-    def databases(folder: PathLike) -> list[str]: ...
+    def databases(folder: PathLike) -> list[DatabaseInfo]: ...
 
     def get_handle(self, key: str) -> Handle: ...
+    def transaction_outcome(self, handle_uuid: str,
+                            transaction_uuid: str) -> TransactionOutcome: ...  # PY-106; gyldan_core value
     def opened(self) -> Opened: ...           # PY-5: for the root's unit
     def units_opened(self) -> list[tuple[str, Opened]]: ...   # PY-5: the UUID of a unit's handle, as text, and what opening the unit did
     def close(self) -> None: ...              # PY-19
@@ -572,6 +677,16 @@ class NativeStorage(StorageIf):               # implements gyldan_core.StorageIf
 
 The handle and instance classes it returns implement `gyldan_core.Handle` and
 `gyldan_core.ConceptInstance`.
+
+In this proposed opening signature, `name` selects the stem and `root_journal`
+selects the filename through gyldan-shared. `database_id` retains explicit
+UUID selection. Supplying more than one selector is refused before opening;
+with none, shared applies PY-4's sole-database rule. A string is never guessed
+to be a stem, filename or UUID from its spelling. Listing preserves the
+provider's diagnostics and any entries with unavailable symbolic fields;
+the wrapper neither invents a name nor silently drops a damaged set. These
+spellings do not choose filename suffix syntax or extensions, which belong
+to the catalogue's format contract.
 
 For tests only (PY-57, PY-66), and no part of the interface a program uses:
 
@@ -597,9 +712,9 @@ What each call this module adds is (PY-3):
 | Python call | What it is |
 | --- | --- |
 | `NativeStorage()` | gyldan-memory's `Database::create`, then its `open` for a storage over that database |
-| `NativeStorage.create` | gyldan-shared's `create` |
-| `NativeStorage.open` | gyldan-shared's `open`, with the database named when an id is given |
-| `NativeStorage.databases` | gyldan-shared's `list` |
+| `NativeStorage.create` | gyldan-shared's `create`, with the chosen database stem |
+| `NativeStorage.open` | gyldan-shared's directory-only, symbolic-selector or database-UUID `open` route |
+| `NativeStorage.databases` | gyldan-shared's `list`, preserving each database's stem, root-journal filename and UUID |
 | `NativeStorage.opened`, `units_opened` | What `create` or `open` returned for the root's unit, and gyldan-shared's `opened` for every unit |
 | `NativeStorage.close` | Letting go of the storage and of every handle made from it (PY-19) |
 | `NativeStorage.reopen` | In memory: gyldan-memory's `open` for a new storage over the database it kept. In a folder: gyldan-shared's `open` again, as first opened (PY-50) |
@@ -704,17 +819,46 @@ has `migrate(function)`, `run_migrations(handle, concept)`,
 
 - The conformance suite of gyldan-core-py, on a database in memory and on one
   in a folder.
+- PY-4: create named databases in one folder, list their names, root-journal
+  filenames and UUIDs, and select by stem, root-journal filename or UUID.
+  Directory-only open succeeds only for one logical database, regardless of
+  how many child journals or segments it owns. None, several, conflicting
+  selectors and duplicate root journals produce named refusals. Related-file
+  stems follow the catalogue convention; header membership is not inferred
+  from a common prefix. Listing preserves provider diagnostics and unavailable
+  names for damaged sets. The wrapper delegates all naming and selection.
 - The same random run on gyldan-test-py and on the native module, with every
   result compared, including the class of every error raised. Both are given
   the same source of ids (PY-66).
 - PY-5: a database opened as found, one brought up to date, one rebuilt, one
-  opened to read only and one opened while another writer holds the lock
+  healthy database opened to read only and one opened while another writer holds the lock
   each say so, and each reads what was committed or published. A child's
   unit says what its opening did once a handle of it is used. A storage in
   memory says opened as found.
+  Pause a rebuild and check `DatabaseRefused` with reason `rebuilding` for
+  affected current reads, new transactions and fresh opens needing that
+  state; after completed
+  publication, they expose the final handle-local change. Previously
+  captured complete reads may finish, and retained stale objects stay
+  readable. Provider read-only checks take no
+  locks, and healthy writable opens exclude rebuild.
 - PY-6 and PY-104: each of the five classes raised for its kind, with its
   reason; each refusal of a create and of an open raised as
   `DatabaseRefused` with its reason.
+- PY-106: preserve both UUIDs on an uncertain-commit error, open a fresh
+  storage at the same database location, and query the requested handle's
+  attempt. Compare all three statuses with the provider, including committed lifecycle operations
+  with no change number, partial evidence and still-live attempts. A result
+  never triggers automatic retry or makes old objects writable. Verify
+  fresh retry UUIDs and the conditions for reusing a handle-local change
+  number.
+- PY-107: retain API objects and local edits after commit I/O failure. Read
+  scalars, defaults, collections, references and properties never read before
+  the failure, including after fresh-session recovery and later allocation.
+  Check the provider's retained view, not just cache hits. Mutation, starting
+  or completing transactions, new handles/fixed views and failed-session
+  reopen produce the named stale-state error; a fresh storage and an outcome answer do not revive old
+  objects. Explicit close still invokes its separate refusal/lifetime rules.
 - PY-12 and PY-60 to PY-62: a value and a key of every kind out and back,
   `1`, `1.0`, `True` and `"1"` as four keys, and each refusal.
 - PY-103: a child and its parent each number their own changes, so that a
@@ -768,6 +912,11 @@ has `migrate(function)`, `run_migrations(handle, concept)`,
 - Transactions: PY-29 and PY-70; PY-71, also for a transaction that changed
   nothing; PY-89, also when the store's rollback raises; each refusal of
   PY-86.
+  For PY-89, write and run a query that flushes the pending edits, then raise
+  a body exception. Check that rollback publishes no change, reopening and
+  replay preserve the prior committed state, and objects discard edits and
+  remain reusable even when rollback raises. Uncommitted journal records may
+  remain; the test does not require an empty journal or no emitted bytes.
 - Attributes: PY-82; PY-83 and PY-84, by counting the writes that reach the
   store, with a list edited and put back and an integer changed to the equal
   float; PY-85 and PY-93, with one wrong entry in a list; PY-74 and PY-75,
@@ -782,6 +931,14 @@ has `migrate(function)`, `run_migrations(handle, concept)`,
   query on a class whose concept others extend (PY-46); a query inside a
   transaction that commits and one that fails (PY-40); and the same results
   on gyldan-test-py and on the native module.
+  Query and no-condition listing supply actual concept/captured-view/class
+  metadata for cold derived-class construction without follow-up reads
+  (PY-41, PY-46). Cover repeated concepts and recursive schema references
+  without eagerly loading every result's property values. Lookup, query and
+  references reuse the original ObjectHandle's canonical object; repeated
+  runs do not rebind it. In a transaction, schema metadata is stamped with
+  the starting committed schema while matching includes staged values;
+  materializing an uncommitted concept is refused.
 - Folders: PY-47, with an entry in several folders, a cycle, an earlier view
   and a child handle; each refusal of PY-48; PY-49, installed twice.
 - PY-94: the kept output of the `yidl` templates is what they produce.
@@ -810,7 +967,12 @@ undoing what is built first.
 
 - **Migrations:** PY-30 to PY-36, PY-101 and PY-102.
 - **Calls beyond the interface.** Settled with the Python interface, when work
-  on the Python repositories starts; see gyldan-core-py.
+  on the Python repositories starts; see gyldan-core-py. Query, listing,
+  conditions and result support under PY-41/PY-46 are required now and
+  excluded from this deferral.
+- **Multiple-parent handle inheritance.** Direct-parent metadata uses a
+  UUID list, but first-build creation and merge calls remain single-parent
+  (PYC-40). This is unrelated to concept or generated-class inheritance.
 - **More functions on an object.** The first build has `instance_id` and
   `current`. Later ones give, for an object: the handle it belongs to; the
   change its reads are based on; the last change to its instance; the
@@ -825,17 +987,16 @@ Decisions that go with them, to be made then:
   handle. If the database evaluates it, the expressions are a small language
   of their own.
 - **Which calls beyond the interface the native classes keep** (see the deferred additions in gyldan-core-py).
-- **What the object layer needs from the interface.** The eight calls
-  gyldan-core-py lists as additions: the keys of a keyed property (PY-74);
-  whether a concept is, or extends, another (PY-48, PY-77); every instance
-  of a concept, and the instances for which a condition holds, with a Python
-  form for a condition tree (PY-41, PY-46); whether a transaction is open
+- **What the object layer needs from the interface.** The calls still to
+  settle are the keys of a keyed property (PY-74); whether a concept is,
+  or extends, another (PY-48, PY-77); whether a transaction is open
   (PY-29); removing one entry of a keyed property (PY-75); which database a
   handle belongs to (PY-77); and a read that gives a value together with its
-  definition's `required` and `default`, in one state (PY-24). Beyond those
-  eight: the version an open transaction reads at, without which PY-97
-  promises nothing inside a transaction. PY-20 and PY-41 hold only once the
-  interface has them.
+  definition's `required` and `default`, in one state (PY-24). Beyond those:
+  the version an open transaction reads at, without which PY-97 promises
+  nothing inside a transaction. PY-20 holds in full once the interface has
+  those calls. Query/listing, conditions and result metadata are already
+  required by PY-41 and PY-46; only their exact new spelling is proposed.
 
 ## Open decisions
 
@@ -850,10 +1011,10 @@ Decisions that go with them, to be made then:
    view for each change, so that two calls share their classes and objects;
    or each call gives a view of its own, and "one object for an instance"
    holds for each call separately.
-3. **Objects after a commit whose outcome is not known** (PY-89; CORE-13 of
-   gyldan-core). Either the objects discard their edits as after a rollback;
-   or they keep them until the outcome is known. With it goes how the caller
-   learns the outcome later.
+3. **Settled: objects after commit I/O failure.** PY-107 retains them as
+   readable, stale objects with their local edits. Mutations and failed-session
+   reopening are refused; a fresh storage never revives old objects. PY-106
+   supplies outcome lookup through a fresh storage at the same location.
 4. **A stored reference that no longer fits its property** (PY-76, PY-77),
    as after the property's target concept is changed. On a read it is either
    returned as it is, read as `None`, or refused by name.
