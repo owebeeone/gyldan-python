@@ -513,6 +513,17 @@ gyldan-python is gyldan for Python programs. It has two parts:
   cleanup preserves their read ownership while permitting fresh recovery.
   Explicit close still follows PY-9, PY-19 and PY-50. An arbitrary read I/O error does
   not by itself invoke this commit-failure rule.
+- **PY-108.** A proven noncommitted staging append failure (CORE-149/PYC-45)
+  immediately clears the failed handle's tentative object state and cached
+  readings, including after a query-triggered flush whose exception is caught
+  inside the block. Existing instances and retained collection views read the
+  pinned transaction-start view; pending-only objects become invalid. The
+  transaction retains the original `StagingIOError`, accepts no more writes,
+  and reports it at block exit while ending the provider attempt. An error
+  during context entry is cleaned up there because no exit callback will run.
+  A new transaction reuses the same open session, handle, instances and retained
+  collection views after provider-managed writer recovery. No unrelated handle
+  is invalidated. This is separate from PY-107's unknown/commit I/O retention.
 - **PY-89.** When a block ends with a body exception, or its commit is
   definitely refused without an I/O failure, every edit is discarded, the
   store's transaction is rolled back, and the transaction has no committed
@@ -558,9 +569,12 @@ gyldan-python is gyldan for Python programs. It has two parts:
   type is not its property's is refused.
 - **PY-74.** A property with many entries is one attribute. Outside a
   transaction, and on a handle fixed at a change, a list reads as a tuple and
-  a map as a read-only `KeyMap`. Inside a transaction each reads as a list
-  or a mutable `KeyMap` that can be edited in place. A property with no entries reads as
-  empty. The entries one read gives all come from one state of the database.
+  a map as a read-only `KeyMap`. Inside a transaction each reads as a guarded
+  mutable list/mapping view, supporting ordinary in-place edits. Retained views
+  resolve through their instance after rollback and later transactions; writes
+  outside an active writable transaction refuse. List positions and tagged map
+  keys retain their usual meaning. A property with no entries reads as empty.
+  The entries one read gives all come from one state of the database.
 - **PY-75.** A list is keyed by position: its entry *i* is stored under
   position *i*. An edit made in place, with no assignment, is committed like
   any other. At commit only the entries that differ are written and each

@@ -33,6 +33,22 @@ class ListView(MutableSequence):
     def copy(self):
         return list(self._values())
 
+    def __add__(self, other):
+        return self.copy() + other
+
+    def __radd__(self, other):
+        return other + self.copy()
+
+    def __mul__(self, count):
+        return self.copy() * count
+
+    __rmul__ = __mul__
+
+    def __imul__(self, count):
+        values = self._values(writing=True)
+        values *= count
+        return self
+
     def __eq__(self, other):
         return isinstance(other, Sequence) and list(self) == list(other)
 

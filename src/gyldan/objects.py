@@ -22,8 +22,8 @@ from gyldan_core import (
     PropertyValue as V,
 )
 
-from .generation import ClassFacts, class_facts, factory, property_facts, signature
 from .collections import ListView, MapView
+from .generation import ClassFacts, class_facts, factory, property_facts, signature
 from .keys import KeyMap
 
 _REMOVE = object()
@@ -486,7 +486,17 @@ class Transaction:
             raise NotAllowed("transaction_open")
         if self.owner._fixed or self.owner._stale:
             raise NotAllowed("fixed" if self.owner._fixed else "stale_after_io_failure")
-        self.owner._backend.start_transaction()
+        self.change_number = None
+        self.failure = None
+        self.participants.clear()
+        self.created.clear()
+        try:
+            self.owner._backend.start_transaction()
+        except StagingIOError as error:
+            # __enter__ has not returned, so Python will never call __exit__.
+            # A streamed BEGIN failure must not strand its end notification.
+            self._staging_failed(error)
+            self._end_failed()
         self.owner._transaction = self
         self.active = True
         return self
@@ -588,7 +598,9 @@ class Transaction:
                 self.owner._backend.rollback()
         except BaseException as error:  # noqa: BLE001 -- preserve the original staging cause
             if error is not self.failure:
-                self.failure.add_note(f"Transaction cleanup also failed: {type(error).__name__}: {error}")
+                self.failure.add_note(
+                    f"Transaction cleanup also failed: {type(error).__name__}: {error}"
+                )
         raise self.failure
 
     def _clear(self):

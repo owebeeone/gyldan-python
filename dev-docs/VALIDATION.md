@@ -1,5 +1,10 @@
 # Object-layer qualification
 
+The subsequent [staging rollback qualification](STAGING_ROLLBACK_VALIDATION.md)
+records all 15 profiles / 30 configurations passing with 183 cases each,
+including actual x86-64 Python under Rosetta and same-session object reuse.
+The earlier package validation below remains a historical record of its slice.
+
 Validated 17 November 2026. One GCI snapshot of Core Py, Test Py and the pure
 object layer was dispatched to five environments in parallel. Both Debug and
 Release harness configurations passed in each environment.

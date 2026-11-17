@@ -23,7 +23,9 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     environment = build / "python-env"
     if not (environment / "pyvenv.cfg").exists():
-        venv.EnvBuilder(with_pip=True).create(environment)
+        # POSIX relocatable interpreters find their shared library relative to
+        # the original executable. Keep that identity through a symlink.
+        venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)

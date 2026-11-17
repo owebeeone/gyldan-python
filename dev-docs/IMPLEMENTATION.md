@@ -57,6 +57,32 @@ no-op detection. Body/definite failures clear local edits and roll back;
 rollback cleanup errors do not replace the original failure. Commit I/O failure
 retains local edits and unread provider state, permanently refusing mutations.
 
+Proven staging append failures use Core Py's distinct `StagingIOError` contract.
+The native provider must restore its pinned start view before raising. The
+object layer immediately clears working/staged/baseline values and all cached
+readings for that ObjectHandle, including nonparticipating cached objects, and
+invalidates its pending creations. It does this at query flush and creation as
+well as at exit, so catching the first exception cannot expose tentative values.
+The failure stays latched until the end callback acknowledges the provider
+attempt and throws the original cause again. Context-entry failures are ended
+inside `__enter__`, since Python will not call `__exit__` for them.
+
+Mutable collections use guarded views over instance state. Retained list/map
+views therefore reflect rollback and join a later transaction through the same
+instance; they cannot silently edit an abandoned Python list. Outside a writable
+transaction their writes refuse. Ordinary detached copies and previously
+captured immutable provider views are unaffected. A new transaction uses the
+same ObjectHandle and instances; stopped-writer recovery belongs to the provider.
+The wrapper never repairs journals, resumes a stopped writer or retries edits.
+
+The fault adapter in `tests/test_staging_rollback.py` exercises that public
+provider transition using Test Py snapshots and rollback. It proves wrapper
+behavior, not native journal durability or a compiled Python binding. Engine's
+actual writer/recovery tests remain separate. The native mapping is documented
+in Core Py's [API addendum](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_API.md).
+The [rollback validation report](STAGING_ROLLBACK_VALIDATION.md) records the
+completed 15-profile GCI run and its native integration limits.
+
 ## Map-key decision
 
 Maps follow Query's tagged variants, superseding the earlier homogeneous-map

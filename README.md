@@ -25,3 +25,7 @@ The distribution currently supplies the pure object layer. Native bindings,
 filesystem providers and migrations are separate work, not emulated here.
 See `dev-docs/IMPLEMENTATION.md` for the shared API, tagged map keys, provenance
 and validation scope.
+
+Proven staging failures roll back live object and collection state while
+allowing a new transaction in the same open session. See the
+[rollback contract and 15-profile GCI qualification](dev-docs/STAGING_ROLLBACK_VALIDATION.md).
