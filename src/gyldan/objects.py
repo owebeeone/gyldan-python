@@ -249,8 +249,16 @@ class ObjectHandle:
     def at(self, version):
         return ObjectHandle(self._backend.at(version))
 
-    def create_handle(self, mode):
-        return ObjectHandle(self._backend.create_handle(mode))
+    def create_handle(self, mode, *, parents=()):
+        if not isinstance(parents, (tuple, list)) or any(
+            not isinstance(p, ObjectHandle) for p in parents
+        ):
+            raise NotAcceptable("invalid_parents")
+        return ObjectHandle(
+            self._backend.create_handle(
+                mode, parents=tuple(p._backend for p in parents)
+            )
+        )
 
     def define(self, declaration, *, name=None):
         """Create/check a concept from class annotations in the caller's transaction.

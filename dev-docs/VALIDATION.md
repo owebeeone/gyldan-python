@@ -6,16 +6,16 @@ Release harness configurations passed in each environment.
 
 | Environment | Python interpreter used by the tests | Pytest result per configuration |
 | --- | --- | --- |
-| Linux x86-64 under WSL | 3.14.4 | 141 passed |
-| Raspberry Pi Linux ARM64 | 3.13.5 | 141 passed |
-| macOS ARM64 | 3.14.3 | 141 passed |
-| Windows x86-64 | 3.15.2 | 140 passed, 1 skipped |
-| Additional Windows x86-64 environment | 3.14.0rc3 | 140 passed, 1 skipped |
+| Linux x86-64 under WSL | 3.14.4 | 169 passed |
+| Raspberry Pi Linux ARM64 | 3.13.5 | 169 passed |
+| macOS ARM64 | 3.14.3 | 169 passed |
+| Windows x86-64 | 3.15.2 | 168 passed, 1 skipped |
+| Additional Windows x86-64 environment | 3.14.0rc3 | 168 passed, 1 skipped |
 
 The skipped case uses real `fork`, unavailable on Windows; the process-marker
 guard case still runs there. The additional Windows interpreter is a release
 candidate, not evidence for the final 3.14 release. The minimum Python 3.12
-suite also passed with warnings treated as errors: 140 passed, 1 fork skip.
+suite also passed with warnings treated as errors: 168 passed, 1 fork skip.
 Interpreter versions above were read from the test process reports, rather
 than inferred from GCI's bootstrap Python or CMake's compiler architecture.
 
@@ -39,6 +39,12 @@ not qualified by this run.
   construction refusal and reusable model conformance.
 - Test Py histories, versions, child modes, merges, failure atomicity,
   session/process guards and the public object API additions.
+- Common folder-catalogue create/list/open, selection diagnostics, independent
+  read-only sessions and per-handle writer contention through MemoryCatalog.
+- Explicit layer-qualified history, changed-property enumeration, transaction
+  version bounds, ordered multiple parents, tombstone precedence, explicit merge
+  destinations and derived lookup. Two 700-operation independent Query traces
+  verify staged/live/fixed results and property history over seven-layer trees.
 - YIDL-generated scalar/collection/reference access, per-handle class identity,
   schema inheritance, schema/default/data change behavior and weak cache lifetime.
 - All adapted probe query/folder regression cases, including eager syntax/type/
@@ -55,7 +61,7 @@ not qualified by this run.
 - Exact regeneration of the maintained template artifact with YIDL 0.1.4 and
   Astichi 1.1.5, and the absence of concrete-provider private access in the facade.
 
-All 51 runtime/build/test files were compared byte for byte with the successful
+All 59 runtime/build/test files were compared byte for byte with the successful
 GCI snapshot after qualification. Later edits were documentation only. Ruff
 checks pass; the generated artifact is validated by regeneration rather than
 rewritten by a formatter. Remaining scope limits are in
