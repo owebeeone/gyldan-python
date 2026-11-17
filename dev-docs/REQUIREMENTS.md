@@ -558,20 +558,21 @@ gyldan-python is gyldan for Python programs. It has two parts:
   type is not its property's is refused.
 - **PY-74.** A property with many entries is one attribute. Outside a
   transaction, and on a handle fixed at a change, a list reads as a tuple and
-  a map as a read-only mapping. Inside a transaction each reads as a list or
-  a dict that can be edited in place. A property with no entries reads as
+  a map as a read-only `KeyMap`. Inside a transaction each reads as a list
+  or a mutable `KeyMap` that can be edited in place. A property with no entries reads as
   empty. The entries one read gives all come from one state of the database.
 - **PY-75.** A list is keyed by position: its entry *i* is stored under
   position *i*. An edit made in place, with no assignment, is committed like
   any other. At commit only the entries that differ are written and each
   entry dropped is removed; no length is stored.
-- **PY-99.** The store keeps keys of different kinds apart, and the object
-  layer reconciles them: the keys of a map attribute are all of one kind,
-  the kind the map's property declares. Each key given is turned to that
-  kind, and one that cannot be turned without loss is refused by name. So
-  keys that Python treats as equal, such as `1`, `1.0` and `True`, never
-  name different entries of one map attribute. How a property declares the
-  kind is open decision 5.
+- **PY-99.** Map attributes follow gyldan-query's tagged key mechanism.
+  Boolean, arbitrary integer, real and text keys may coexist without implicit
+  conversion. `True`, `1` and `1.0` name distinct entries. `KeyMap` accepts raw
+  keys for indexing and returns `QueryKey` keys on iteration, preserving kinds
+  when copied to a Python dict. Colliding input kinds must arrive as tagged
+  keys or a sequence of pairs: a raw Python dict has already collapsed them.
+  Real negative zero is zero; NaN and the no-key sentinel are refused as map
+  entry keys. No new key-kind bootstrap metadata is introduced.
 - **PY-76.** A reference property reads as the object of its target, found
   through the owner's handle, so that the target is seen in the owner's view.
   A reference to nothing reads as `None`. The entries of a list or map of
@@ -988,16 +989,11 @@ Decisions that go with them, to be made then:
   handle. If the database evaluates it, the expressions are a small language
   of their own.
 - **Which calls beyond the interface the native classes keep** (see the deferred additions in gyldan-core-py).
-- **What the object layer needs from the interface.** The calls still to
-  settle are the keys of a keyed property (PY-74); whether a concept is,
-  or extends, another (PY-48, PY-77); whether a transaction is open
-  (PY-29); removing one entry of a keyed property (PY-75); which database a
-  handle belongs to (PY-77); and a read that gives a value together with its
-  definition's `required` and `default`, in one state (PY-24). Beyond those:
-  the version an open transaction reads at, without which PY-97 promises
-  nothing inside a transaction. PY-20 holds in full once the interface has
-  those calls. Query/listing, conditions and result metadata are already
-  required by PY-41 and PY-46; only their exact new spelling is proposed.
+- **Object-layer additions are now implemented** by Core Py PYC-43.
+  See its [API addendum](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md).
+  Query/list support uses the same PYC-42 types, and the shared Python Query
+  module follows PYC-44. Native providers still need to implement that expanded
+  contract; this does not claim a native binding is built.
 
 ## Open decisions
 
@@ -1019,12 +1015,9 @@ Decisions that go with them, to be made then:
 4. **A stored reference that no longer fits its property** (PY-76, PY-77),
    as after the property's target concept is changed. On a read it is either
    returned as it is, read as `None`, or refused by name.
-5. **How a property declares the kind of its map's keys** (PY-99). No
-   built-in property definition holds it. Either gyldan-core gains one more
-   built-in definition on `property` that names the kind; or one of the
-   definitions it already keeps for generating classes, `element_type` or
-   `value_type`, is given that meaning. With it goes what kind a map has
-   when its property declares none.
+5. **Settled: maps follow Query keys.** PY-99 now uses mixed tagged keys;
+   no homogeneous-key declaration/default and no `key_type` field is needed.
+   `element_type`/`value_type` retain their entry-value meanings.
 6. **A required property with no value.** PY-82 as written reads it as
    `None`. The other choices are to refuse the read by name, or to refuse the
    commit that would leave it without a value.

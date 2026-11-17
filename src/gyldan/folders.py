@@ -1,0 +1,185 @@
+"""Folders: containers of folder entries, built on concept inheritance.
+
+    FolderEntry, Folder = install_folders(handle)
+    with handle.transaction():
+        book = handle.create("concept", name="Book")
+        allow_in_folders(book)
+    with handle.transaction():
+        shelf = handle.create("Folder", name="Shelf")
+        dune = handle.create("Book", name="Dune")
+        add(shelf, dune)
+
+A concept whose instances can go in a folder inherits from FolderEntry. Folder
+inherits from FolderEntry too, so folders hold folders. A folder holds its
+entries by UUID, and an entry can be in several folders at once: folders form a
+graph, with no single parent and no path.
+
+Nothing here is known to the store. FolderEntry and Folder are ordinary
+concepts, and a folder's `entries` is an ordinary map of references. See
+dev-docs/design/folder_design.md.
+
+Adapted from the MacBook probe; runs through public Core Py interfaces.
+"""
+
+from .objects import class_facts, instance_id, query
+
+FOLDER_ENTRY = "FolderEntry"
+FOLDER = "Folder"
+
+
+def install_folders(handle):
+    """The FolderEntry and Folder classes of the handle's view, creating the two
+    concepts first if the view has neither."""
+    backend = handle._backend
+    present = []
+    for name in (FOLDER_ENTRY, FOLDER):
+        try:
+            backend.get_concept(name)
+            present.append(name)
+        except KeyError:
+            pass
+    if len(present) == 1:
+        raise ValueError(f"the view has {present[0]} but not the other folder concept")
+    if not present:
+        with handle.transaction():
+            entry = handle.create("concept", name=FOLDER_ENTRY)
+            entry.properties["name"] = handle.create(
+                "property",
+                name="name",
+                property_type="string",
+                required=False,
+            )
+            folder = handle.create("concept", name=FOLDER)
+            allow_in_folders(folder, entry)
+        with handle.transaction():
+            folder.properties["entries"] = handle.create(
+                "property",
+                name="entries",
+                property_type="concept_instance",
+                required=False,
+                shape="map",
+                target_concept=entry,
+            )
+    return handle.get_class(FOLDER_ENTRY), handle.get_class(FOLDER)
+
+
+def allow_in_folders(concept, folder_entry=None):
+    """Make a concept inherit from FolderEntry. Needs a transaction.
+
+    `concept` is the concept's object. `folder_entry` is FolderEntry's object,
+    found in the concept's view when not given.
+    """
+    _require_transaction(concept)
+    if folder_entry is None:
+        folder_entry = _handle_of(concept).get_concept(FOLDER_ENTRY)
+    concept.extends[instance_id(folder_entry)] = folder_entry
+
+
+def add(folder, entry):
+    """Put the entry in the folder. Adding an entry already there changes nothing.
+
+    Raises TypeError for an entry whose concept does not inherit from
+    FolderEntry, and ValueError for one from another view.
+    """
+    _require_folder(folder)
+    _require_transaction(folder)
+    if not _is_a(entry, FOLDER_ENTRY):
+        raise TypeError(f"{type(entry).__name__} does not inherit from {FOLDER_ENTRY}")
+    if _handle_of(entry) is not _handle_of(folder):
+        raise ValueError(
+            "the entry belongs to another view; look it up in the folder's first"
+        )
+    folder.entries[instance_id(entry)] = entry
+
+
+def remove(folder, entry):
+    """Take the entry out of this folder. Raises KeyError if it is not there."""
+    _require_folder(folder)
+    _require_transaction(folder)
+    del folder.entries[instance_id(entry)]
+
+
+def contains(folder, entry):
+    """Whether the entry is in the folder."""
+    _require_folder(folder)
+    return instance_id(entry) in folder.entries
+
+
+def entries(folder):
+    """The folder's entries, each an object of its own class."""
+    _require_folder(folder)
+    return tuple(entry for entry in folder.entries.values() if entry is not None)
+
+
+def folders_of(entry):
+    """Every folder in the entry's view that holds it."""
+    handle = _handle_of(entry)
+    folders = query(handle.get_class(FOLDER))
+    return tuple(folders.where(folders.entries.contains(entry)))
+
+
+def walk(folder):
+    """Every entry reachable from the folder, each once, the folder's own first.
+
+    Folders form a graph and may hold one another in a cycle; each folder is
+    visited once.
+    """
+    _require_folder(folder)
+    seen = {instance_id(folder)}
+    pending = [folder]
+    while pending:
+        current = pending.pop(0)
+        for entry in entries(current):
+            identity = instance_id(entry)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            yield entry
+            if _is_folder(entry):
+                pending.append(entry)
+
+
+def _handle_of(obj):
+    facts = class_facts(type(obj))
+    if facts is None:
+        raise TypeError("expected an object of a class generated by an ObjectHandle")
+    return facts.handle()
+
+
+def _is_a(obj, concept_name):
+    facts = class_facts(type(obj))
+    if facts is None:
+        return False
+    backend = facts.handle()._backend
+    return backend.concept_is_a(
+        facts.concept_id, backend.get_concept(concept_name).get_instance_id()
+    )
+
+
+def _is_folder(obj):
+    return _is_a(obj, FOLDER)
+
+
+def _require_transaction(obj):
+    transaction = _handle_of(obj)._transaction
+    if transaction is None or not transaction.active:
+        raise RuntimeError("a writable transaction is required")
+
+
+def _require_folder(obj):
+    if not _is_folder(obj):
+        raise TypeError(f"{type(obj).__name__} is not a Folder")
+
+
+__all__ = [
+    "FOLDER",
+    "FOLDER_ENTRY",
+    "add",
+    "allow_in_folders",
+    "contains",
+    "entries",
+    "folders_of",
+    "install_folders",
+    "remove",
+    "walk",
+]

@@ -1,9 +1,9 @@
 # gyldan-python design
 
-Status: 16 November 2026. Reconciled with the current
-[requirements](REQUIREMENTS.md). This is a documentation design, not evidence
-that the Gyldan implementation or its platform tests have run. Interface
-spellings marked proposed in the requirements remain proposals.
+Status: 17 November 2026. The pure object layer is implemented over Core Py
+and Test Py. See [implementation and current scope](IMPLEMENTATION.md) and
+[platform validation](VALIDATION.md). Native bindings and provider-only tests
+remain separate; this design still describes their future boundary.
 
 ## Responsibility and scope
 
@@ -14,9 +14,7 @@ YIDL-generated classes, transactions, queries and ordinary folder concepts.
 It owns Python conversion, object identity, caches and binding lifetimes; it
 owns no database model, file layout, journal codec, recovery algorithm or lock.
 
-This reconciliation changes only this `DESIGN.md`. Requirements, production
-code, tests, dependencies and other repositories are reference-only. Future
-implementation is bounded by PY-2: no access beneath the public core, memory
+Implementation remains bounded by PY-2: no access beneath the public core, memory
 and shared interfaces. Follow the [workspace brief](../../dev-docs/DESIGN_BRIEF.md),
 [dependency contracts](../../dev-docs/DEPENDENCY_CONTRACTS.md) and
 [C++ coding standards](../../dev-docs/CPP_CODING_STANDARDS.md).
@@ -341,7 +339,7 @@ It must not create a second schema model or generate pending-definition classes.
 ## Attributes and transaction participants
 
 A scalar attribute uses at most one store read, including a missing value's
-default from the same state (PY-24). The future core-py reading operation maps
+default from the same state (PY-24). The Core Py PYC-43 reading operation maps
 to core `reading`; an extra default lookup is not allowed. Object semantics
 differ from low-level PYC-14: under PY-82 a missing attribute gives its default
 or `None`; the alternative required-value policy remains open decision 6.
@@ -355,9 +353,9 @@ change invalidates entries before returning an outdated value. Fixed views
 retain valid cached values. Class metadata is not fetched again on each
 attribute read. A version check is itself a public store read; it is not
 exempt from PY-24's bound. The live-cache miss issue is recorded below.
-The additional transaction-view support needed for complete PY-97 behavior is
-explicitly deferred in the requirements; do not substitute a local scalar or
-promise transaction-cache completion before that seam exists.
+Core Py PYC-43 now carries the full Version and transaction attempt/revision
+in combined readings. Providers validate cached tokens and fetch a changed
+value in the same public call, rather than first making a version read.
 
 References resolve through the owner's ObjectHandle and its canonical registry,
 including references inside collections and null references as `None`.
@@ -370,20 +368,17 @@ it ignores pending edits, remains valid across commit/rollback, maps references
 to their targets' corresponding facades and exposes immutable collections.
 It is not a permanently frozen `at(n)` object and does not mutate the original.
 
-Collections are one attribute loaded from one state. Outside a transaction
-lists are tuples and maps are read-only mappings; inside they are editable
-lists/dicts and in-place edits participate in the transaction. A list uses
-integer positions and no length field. A map attribute converts every key
-without loss to one declared key kind, preventing Python-equal mixed kinds
-from naming separate entries of that attribute. The storage still supports
-mixed key kinds. How the map declares its kind remains open decision 5; do
-not invent a bootstrap property or choose a default kind here.
+Collections are one attribute loaded from one captured state. Outside a
+transaction lists are tuples and maps are read-only `KeyMap` values; inside,
+lists and maps can be edited in place. Map keys now follow Query's tagged
+variants under the user's settled PY-99 decision. Iterating a map yields
+`QueryKey` wrappers, so copying it to dict preserves Python-equal kinds.
+There is no homogeneous-key metadata or lossy implicit key conversion.
 
-The existing key enumeration plus keyed reads can obtain a collection in one
-captured fixed view, or the transaction's own view. PY-74 requires one state,
-not a one-call collection bound. A bulk entries operation may be useful but
-is not imposed as a prerequisite or added to the public API by this design.
-The core-py key/removal/view additions remain explicitly deferred.
+Core Py PYC-43 supplies keyed enumeration/removal, snapshots, runtime membership,
+state inspection and combined readings. The selected combined read can return
+all requested collection entries and reference-class metadata in one view;
+this does not require a permanent query handle or eagerly fetch other fields.
 
 Setters require an ObjectHandle transaction and register touched values and
 collection entries with their initial typed state. On flush, validate all
@@ -558,51 +553,14 @@ applicable row; document authoring is not a passed runtime suite.
 
 ## Deferred work and unresolved boundaries
 
-Query/listing, conditions and result support are required now at the C++,
-core-py and object layers. Core `instances_of` and `find` are the native
-entry points, with `Condition` carrying the typed tree. Their result contract
-includes instance/concept identity, captured query view, the appropriate
-schema view/stamp and sufficient class metadata for wrapping without extra
-identification/schema reads. Exact new Python and envelope spellings remain
-proposals. This approved query capability is separate from optional indexing
-and unrelated deferred calls.
+The concrete public object API is now supplied by Core Py PYC-43/PYC-44; see
+[the shared API](../../gyldan-core-py/dev-docs/OBJECT_LAYER_API.md). Combined
+readings close the live-cache miss and cold-reference metadata gaps without
+requiring a second public version/schema call. Native bindings must implement
+these capabilities before claiming the same guarantees.
 
-Core-py's remaining additions cover keys, ancestry, transaction state, keyed
-removal, runtime database membership and one-state value/required/default
-reading. Conformance helpers and transaction-view cache support join with
-their calls.
-PYC-37's outcome lookup is already required and is not deferred. Migrations
-PY-30 through PY-36, PY-101/PY-102, multiple-parent handles and additional object
-inspection functions remain deferred. Query metadata is now required;
-general scalar contents envelopes, savepoints or bulk collection-entry methods
-are not added to the public API by that decision.
-
-All current open decisions remain open: old-definition objects, repeated
-historical views, newly invalid stored references, map key declaration/default,
-missing required object attributes, cross-handle reference assignment, allowed
-thread concurrency, additional folder policies and persistent generated-code
-caching. The stale-object choice is settled, not an open decision. Core's
-history inter-layer order and listing/query order are also not chosen here.
-
-The following are actual contract boundaries to resolve, not implementation
-preferences or authorization for changes to dependencies:
-
-- **Live-cache read count.** Checking `get_version()` and then calling
-  `reading()` on a cache miss uses two public store reads and can cross a
-  concurrent commit. Core's `PropertyReading` does not itself give the
-  captured version needed to validate or update a live cache. Metadata checks
-  are not a hidden exception to PY-24. A one-call route satisfying both
-  PY-24 and PY-97 still needs agreement; a fixed-view cache alone does not
-  establish the live-handle case.
-- **Cold reference getter cost.** Core `reading` returns value, required and
-  default, not the actual referenced instance's concept or missing class
-  definition. A cold reference to a derived concept therefore needs
-  `concept_of` and possibly schema reads under the current calls, exceeding
-  PY-24 if those occur within its getter. Warm canonical objects/classes avoid
-  those extra reads, but do not prove the cold case. The one-read requirement
-  stands; a bounded agreed route or requirement clarification is needed.
-  Collections do not share this scalar one-call bound.
-- **Native byte text.** Native text permits non-UTF-8 bytes, while the Python
-  interface returns `str`. The conversion/error policy for such model values
-  is unspecified; do not claim an all-native-value bijection, narrow core's
-  text domain or confuse this with PY-59's already specified path behavior.
+Native memory/shared/folder providers and migrations remain outside this pure
+object implementation. The provisional choices and remaining contract limits
+are listed in [IMPLEMENTATION.md](IMPLEMENTATION.md). Class declarations currently
+cover scalar annotations; full class-declaration synchronization is separate
+from metadata-driven object construction and generated-class inheritance.

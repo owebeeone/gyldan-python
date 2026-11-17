@@ -1,0 +1,302 @@
+"""Query regression cases adapted from the MacBook prop8 probe.
+The backend is Test Py and queries forward the shared typed AST.
+"""
+
+import unittest
+
+from gyldan import ObjectHandle, instance_id, query
+from gyldan_core import HandleEnum
+from gyldan_testing import MemoryStorage
+
+
+class LibraryCase(unittest.TestCase):
+    """Book and Person concepts, and three books."""
+
+    def setUp(self):
+        self.store = MemoryStorage()
+        self.addCleanup(self.store.close)
+        self.backend = self.store.get_handle("main")
+        self.handle = ObjectHandle(self.backend)
+        with self.handle.transaction():
+            person = self.handle.create("concept", name="Person")
+            person.properties["name"] = self.prop("name", "string")
+            book = self.handle.create("concept", name="Book")
+            book.properties["title"] = self.prop("title", "string")
+            book.properties["pages"] = self.prop("pages", "number")
+            book.properties["read"] = self.prop("read", "boolean")
+            book.properties["tags"] = self.prop("tags", "string", shape="list")
+            book.properties["ratings"] = self.prop("ratings", "number", shape="map")
+            book.properties["isbn-13"] = self.prop(
+                "isbn-13", "string", python_name="isbn"
+            )
+            book.properties["serial"] = self.prop("serial", "bigint")
+        with self.handle.transaction():
+            book.properties["author"] = self.prop(
+                "author", "concept_instance", target_concept=person
+            )
+            book.properties["editors"] = self.prop(
+                "editors",
+                "concept_instance",
+                shape="list",
+                target_concept=person,
+            )
+        with self.handle.transaction():
+            self.frank = self.handle.create("Person", name="Frank")
+            self.jane = self.handle.create("Person", name="Jane")
+            self.dune = self.handle.create(
+                "Book",
+                title="Dune",
+                pages=412,
+                read=True,
+                tags=["sf", "classic"],
+                ratings={"amy": 5},
+                author=self.frank,
+                isbn="978-0441013593",
+                serial=2**100,
+            )
+            self.emma = self.handle.create(
+                "Book",
+                title="Emma",
+                pages=474.0,
+                tags=["classic"],
+                author=self.jane,
+                editors=[self.frank],
+            )
+            self.blank = self.handle.create("Book")
+        self.Book = self.handle.get_class("Book")
+        self.q = query(self.Book)
+
+    def prop(self, name, kind, **metadata):
+        return self.handle.create(
+            "property", name=name, property_type=kind, required=False, **metadata
+        )
+
+    def titles(self, found):
+        return sorted(book.title or "-" for book in found)
+
+
+class QueryTest(LibraryCase):
+    def test_a_query_with_no_condition_lists_every_instance(self):
+        self.assertEqual(self.titles(self.q), ["-", "Dune", "Emma"])
+        people = query(self.handle.get_class("Person"))
+        self.assertEqual(sorted(person.name for person in people), ["Frank", "Jane"])
+
+    def test_the_objects_found_are_the_views_own(self):
+        found = list(self.q.where(self.q.title == "Dune"))
+        self.assertEqual(len(found), 1)
+        self.assertIs(found[0], self.dune)
+        self.assertIs(self.q.where(self.q.title == "Emma").first(), self.emma)
+        self.assertIsNone(self.q.where(self.q.title == "Nope").first())
+
+    def test_comparisons(self):
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.title != "Dune")), ["-", "Emma"])
+        self.assertEqual(self.titles(q.where(q.pages > 412)), ["Emma"])
+        self.assertEqual(self.titles(q.where(q.pages >= 412)), ["Dune", "Emma"])
+        self.assertEqual(self.titles(q.where(q.pages < 474)), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.pages.between(400, 420))), ["Dune"])
+        self.assertEqual(
+            self.titles(q.where(q.pages.between(None, None))), ["Dune", "Emma"]
+        )
+        self.assertEqual(self.titles(q.where(q.title.is_in(["Emma", "Zed"]))), ["Emma"])
+        self.assertEqual(self.titles(q.where(q.read == True)), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.title.missing())), ["-"])
+        self.assertEqual(self.titles(q.where(q.title.exists())), ["Dune", "Emma"])
+
+    def test_numbers_compare_as_numbers(self):
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.pages == 474)), ["Emma"])
+        self.assertEqual(self.titles(q.where(q.pages == 412.0)), ["Dune"])
+
+    def test_conditions_combine(self):
+        q = self.q
+        self.assertEqual(
+            self.titles(q.where((q.title == "Dune") | (q.pages > 450))),
+            ["Dune", "Emma"],
+        )
+        self.assertEqual(
+            self.titles(q.where((q.title == "Dune") & (q.pages > 450))), []
+        )
+        self.assertEqual(
+            self.titles(q.where(~(q.title == "Dune") & q.title.exists())), ["Emma"]
+        )
+        narrowed = q.where(q.tags.contains("classic")).where(q.pages > 450)
+        self.assertEqual(self.titles(narrowed), ["Emma"])
+
+    def test_lists_and_maps(self):
+        q = self.q
+        self.assertEqual(
+            self.titles(q.where(q.tags.contains("classic"))), ["Dune", "Emma"]
+        )
+        self.assertEqual(self.titles(q.where(q.tags[1] == "classic")), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.tags.has_key(1))), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.tags.exists())), ["Dune", "Emma"])
+        self.assertEqual(self.titles(q.where(q.tags.missing())), ["-"])
+        self.assertEqual(self.titles(q.where(q.ratings["amy"] >= 4)), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.ratings.has_key("amy"))), ["Dune"])
+
+    def test_references(self):
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.author == self.frank)), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.author != self.frank)), ["-", "Emma"])
+        self.assertEqual(self.titles(q.where(q.editors.contains(self.frank))), ["Emma"])
+        self.assertEqual(
+            self.titles(q.where(q.author.is_in([self.frank, self.jane]))),
+            ["Dune", "Emma"],
+        )
+
+    def test_a_bigint_property_holds_and_finds_any_int(self):
+        self.assertEqual(self.dune.serial, 2**100)
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.serial == 2**100)), ["Dune"])
+        self.assertEqual(self.titles(q.where(q.serial > 2**99)), ["Dune"])
+        with self.handle.transaction():
+            self.emma.serial = -(7**90)
+        self.assertEqual(self.handle.get(instance_id(self.emma)).serial, -(7**90))
+        self.assertEqual(self.titles(q.where(q.serial < 0)), ["Emma"])
+        with self.assertRaises(TypeError):
+            _ = q.serial == 1.5
+        with self.assertRaises(TypeError):
+            _ = q.pages == 2**70
+
+    def test_a_map_key_can_be_an_int_of_any_size(self):
+        with self.handle.transaction():
+            self.emma.ratings = {2**80: 3, -(2**70): 4, "amy": 2}
+        self.assertEqual(
+            self.handle.get(instance_id(self.emma)).ratings,
+            {2**80: 3, -(2**70): 4, "amy": 2},
+        )
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.ratings[2**80] == 3)), ["Emma"])
+        self.assertEqual(self.titles(q.where(q.ratings.has_key(-(2**70)))), ["Emma"])
+        with self.handle.transaction():
+            del self.emma.ratings[2**80]
+        self.assertEqual(self.titles(q.where(q.ratings.has_key(2**80))), [])
+
+    def test_a_python_name_is_used_for_the_term(self):
+        q = self.q
+        self.assertEqual(self.titles(q.where(q.isbn == "978-0441013593")), ["Dune"])
+
+    def test_each_run_reads_the_view_as_it_is_then(self):
+        dune_or_dark = self.q.where(self.q.title.is_in(["Dune", "Dark"]))
+        self.assertEqual(self.titles(dune_or_dark), ["Dune"])
+        with self.handle.transaction():
+            self.blank.title = "Dark"
+        self.assertEqual(self.titles(dune_or_dark), ["Dark", "Dune"])
+
+    def test_a_query_in_a_transaction_sees_its_edits(self):
+        q = self.q
+        with self.handle.transaction():
+            self.emma.title = "Emma Woodhouse"
+            self.emma.tags.append("romance")
+            self.assertEqual(
+                self.titles(q.where(q.title == "Emma Woodhouse")), ["Emma Woodhouse"]
+            )
+            self.assertEqual(
+                self.titles(q.where(q.tags.contains("romance"))), ["Emma Woodhouse"]
+            )
+            # A later edit in the same transaction is still committed.
+            self.emma.title = "Emma W."
+        self.assertEqual(
+            self.backend.get_instance(instance_id(self.emma))
+            .get_property("title")
+            .value,
+            "Emma W.",
+        )
+        self.assertEqual(self.titles(q.where(q.title == "Emma Woodhouse")), [])
+
+    def test_a_query_in_a_failed_transaction_leaves_nothing(self):
+        q = self.q
+        with self.assertRaisesRegex(RuntimeError, "abort"), self.handle.transaction():
+            self.emma.title = "Gone"
+            self.assertEqual(self.titles(q.where(q.title == "Gone")), ["Gone"])
+            raise RuntimeError("abort")
+        self.assertEqual(self.titles(q.where(q.title == "Gone")), [])
+        self.assertEqual(self.emma.title, "Emma")
+
+
+class RefusalTest(LibraryCase):
+    def assertRefused(self, build, error=TypeError):
+        with self.assertRaises(error):
+            build()
+
+    def test_values_must_suit_the_property(self):
+        q = self.q
+        self.assertRefused(lambda: q.title == 3)
+        self.assertRefused(lambda: q.pages == "412")
+        self.assertRefused(lambda: q.pages == True)
+        self.assertRefused(lambda: q.read == 1)
+        self.assertRefused(lambda: q.title == None)
+        self.assertRefused(lambda: q.author == "Frank")
+        self.assertRefused(lambda: q.author == self.dune, ValueError)
+
+    def test_operations_must_suit_the_shape(self):
+        q = self.q
+        self.assertRefused(lambda: q.tags == "sf")
+        self.assertRefused(lambda: q.tags < "x")
+        self.assertRefused(lambda: q.title.contains("D"))
+        self.assertRefused(lambda: q.title[0])
+        self.assertRefused(lambda: q.author > self.frank)
+        self.assertRefused(lambda: q.tags["first"])
+        self.assertRefused(lambda: q.tags[0][0])
+
+    def test_python_boolean_syntax_is_refused(self):
+        q = self.q
+        self.assertRefused(lambda: (q.title == "a") and (q.pages == 1))
+        self.assertRefused(lambda: not (q.title == "a"))  # noqa: SIM201 -- intentional Python boolean syntax refusal
+        self.assertRefused(lambda: 400 < q.pages < 500)
+        self.assertRefused(lambda: "sf" in q.tags)
+        self.assertRefused(lambda: q.title == "Dune" & q.pages == 412)
+        self.assertRefused(lambda: q.title & q.pages)
+
+    def test_unknown_properties_raise_attribute_error(self):
+        self.assertRefused(lambda: self.q.publisher, AttributeError)
+        self.assertRefused(lambda: self.q.where("title == 'Dune'"))
+
+    def test_a_condition_belongs_to_its_class(self):
+        people = query(self.handle.get_class("Person"))
+        self.assertRefused(lambda: self.q.where(people.name == "Frank"), ValueError)
+        self.assertRefused(
+            lambda: (self.q.title == "Dune") & (people.name == "Frank"), ValueError
+        )
+        # Two queries of one class share terms.
+        other = query(self.Book)
+        self.assertEqual(self.titles(other.where(self.q.title == "Dune")), ["Dune"])
+
+    def test_query_takes_a_generated_class(self):
+        self.assertRefused(lambda: query(int))
+        self.assertRefused(lambda: query(self.dune))
+
+
+class ViewTest(LibraryCase):
+    def test_classes_belong_to_one_view(self):
+        earlier = self.handle.at(self.handle.get_version())
+        self.assertIsNot(earlier.get_class("Book"), self.Book)
+        self.assertIsNot(type(earlier.get(instance_id(self.dune))), type(self.dune))
+        child = self.handle.create_handle(HandleEnum.OVERLAY)
+        self.assertIsNot(child.get_class("Book"), self.Book)
+        # Within one view a data commit keeps the class.
+        with self.handle.transaction():
+            self.dune.pages = 500
+        self.assertIs(self.handle.get_class("Book"), self.Book)
+
+    def test_a_query_runs_in_its_classs_view(self):
+        child = self.handle.create_handle(HandleEnum.COW)
+        earlier = self.handle.at(self.handle.get_version())
+        with self.handle.transaction():
+            self.blank.title = "Dark"
+        live = self.q.where(self.q.title == "Dark")
+        self.assertEqual(self.titles(live), ["Dark"])
+        for view in (child, earlier):
+            q = query(view.get_class("Book"))
+            self.assertEqual(self.titles(q.where(q.title == "Dark")), [])
+
+    def test_a_reference_from_another_view_is_refused(self):
+        child = self.handle.create_handle(HandleEnum.OVERLAY)
+        frank_there = child.get(instance_id(self.frank))
+        with self.assertRaises(ValueError):
+            self.q.where(self.q.author == frank_there)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,548 @@
+"""Object identities, transactions and typed deltas over public Core Py APIs.
+
+Adapted from the probe's ObjectHandle/WrapperHandle/WrapperTransaction design.
+Provider internals, native imports and the probe's migration hooks are omitted.
+"""
+
+import weakref
+from collections.abc import Mapping
+
+from gyldan_core import (
+    ROOT_CONCEPT_ID,
+    NotAcceptable,
+    NotAllowed,
+    NotThere,
+    QueryKey,
+)
+from gyldan_core import (
+    PropertyType as T,
+)
+from gyldan_core import (
+    PropertyValue as V,
+)
+
+from .generation import ClassFacts, class_facts, factory, property_facts, signature
+from .keys import KeyMap
+
+_REMOVE = object()
+_MANY = {"list", "map", "reference_list", "reference_map"}
+
+
+class _Object:
+    __slots__ = ("__weakref__", "_current", "_state")
+
+    def __init__(self, state):
+        self._state = state
+        self._current = None
+
+
+def instance_id(obj):
+    if not isinstance(obj, _Object):
+        raise NotAcceptable("not_generated_object")
+    return obj._state.identity
+
+
+def current(obj):
+    if not isinstance(obj, _Object):
+        raise NotAcceptable("not_generated_object")
+    if isinstance(obj._state, _CurrentState):
+        return obj
+    if obj._current is None:
+        obj._current = type(obj)(_CurrentState(obj._state))
+    return obj._current
+
+
+def _hierarchy_key(identity, graph, path=()):
+    if identity in path:
+        raise NotAcceptable("concept_cycle")
+    descriptor = graph[identity]
+    own = signature(descriptor, property_facts(descriptor, graph))
+    return own, tuple(
+        _hierarchy_key(p, graph, path + (identity,)) for p in descriptor.parents
+    )
+
+
+class ObjectHandle:
+    def __init__(self, handle):
+        self._backend = handle
+        self._scope = handle.database_identity()
+        self._fixed = handle.is_fixed()
+        self._classes = {}
+        self._instances = {}
+        self._transaction = None
+        self._stale = False
+
+    def get_version(self):
+        return self._backend.get_version()
+
+    def _class_from_graph(self, identity, graph):
+        if identity not in graph:
+            raise NotAllowed("uncommitted_concept")
+        descriptor = graph[identity]
+        props = property_facts(descriptor, graph)
+        key = _hierarchy_key(identity, graph)
+        found = self._classes.get(identity)
+        if found is not None and found[0] == key:
+            return found[1]
+        bases = tuple(
+            self._class_from_graph(parent, graph) for parent in descriptor.parents
+        ) or (_Object,)
+        try:
+            cls = factory(self._scope, signature(descriptor, props), props)(bases)
+        except TypeError as error:
+            raise NotAcceptable(
+                "invalid_python_inheritance", descriptor.name
+            ) from error
+        ancestry = frozenset({identity}).union(
+            *(class_facts(b).ancestry for b in bases if b is not _Object)
+        )
+        cls._gyld_facts = ClassFacts(weakref.ref(self), identity, props, ancestry, key)
+        self._classes[identity] = key, cls
+        return cls
+
+    def _wrap(self, metadata):
+        if not metadata.class_available:
+            raise NotAllowed("uncommitted_concept")
+        cls = self._class_from_graph(metadata.concept_id, metadata.descriptors)
+        key = metadata.instance_id, class_facts(cls).signature
+        if key not in self._instances:
+            obj = cls(_State(self, metadata.instance_id, class_facts(cls)))
+            self._instances[key] = obj
+        return self._instances[key]
+
+    def get(self, identity):
+        return self._wrap(self._backend.describe_instance(identity))
+
+    def get_concept(self, name):
+        return self.get(self._backend.get_concept(name).get_instance_id())
+
+    def _concept(self, concept):
+        if isinstance(concept, str):
+            return self._backend.get_concept(concept).get_instance_id()
+        if (
+            not isinstance(concept, _Object)
+            or class_facts(type(concept)).concept_id != ROOT_CONCEPT_ID
+        ):
+            raise NotAcceptable("not_concept")
+        if concept._state.owner is not self:
+            raise NotAcceptable("foreign_handle")
+        return instance_id(concept)
+
+    def get_class(self, concept):
+        identity = self._concept(concept)
+        return self._class_from_graph(identity, self._backend.schema(identity))
+
+    def _writable(self):
+        if self._stale:
+            raise NotAllowed("stale_after_io_failure")
+        if self._fixed:
+            raise NotAllowed("fixed")
+        if self._transaction is None or not self._transaction.active:
+            raise NotAllowed("no_transaction")
+        if self._backend.is_closed():
+            raise NotAllowed("handle_closed")
+
+    def create(self, concept, **properties):
+        self._writable()
+        identity = self._concept(concept)
+        cls = self._class_from_graph(identity, self._backend.schema(identity))
+        facts = class_facts(cls)
+        if any(name not in facts.properties for name in properties):
+            raise NotAcceptable("undefined_property")
+        name = properties.get("name", "") if identity == ROOT_CONCEPT_ID else ""
+        if identity == ROOT_CONCEPT_ID and (type(name) is not str or not name):
+            raise NotAcceptable("invalid_concept_name")
+        # Validate all values before asking the provider for one atomic builder.
+        encoded = []
+        for attribute, value in properties.items():
+            prop = facts.properties[attribute]
+            values = self._encode_field(prop, value)
+            encoded.extend(
+                (prop.storage_name, key, payload)
+                for key, payload in values.items()
+                if payload is not _REMOVE
+            )
+        definition = self._backend.get_instance(identity)
+        builder = definition.get_concept_builder(name)
+        for storage_name, key, value in encoded:
+            builder.set_keyed_property(storage_name, key.value, value)
+        created = builder.build()
+        result = self.get(created)
+        self._transaction.created.append(result)
+        return result
+
+    def _encode_scalar(self, prop, value, *, for_query=False):
+        if value is None:
+            if for_query:
+                raise NotAcceptable(
+                    "null_query_operand", "Use exists() or missing() instead of None"
+                )
+            if prop.property_type is T.CONCEPT_INSTANCE:
+                return V(None, T.CONCEPT_INSTANCE)
+            if prop.property_type is T.NULL:
+                return V(None, T.NULL)
+            return _REMOVE
+        if prop.property_type is T.CONCEPT_INSTANCE:
+            if not isinstance(value, _Object):
+                raise NotAcceptable("not_generated_reference")
+            state = (
+                value._state.state
+                if isinstance(value._state, _CurrentState)
+                else value._state
+            )
+            if state.invalid:
+                raise NotThere("rolled_back_reference")
+            target = class_facts(type(value))
+            if value._state.owner._scope is not self._scope:
+                raise NotAcceptable("foreign_database")
+            if for_query and value._state.owner is not self:
+                raise NotAcceptable("foreign_handle")
+            if (
+                prop.target_concept is not None
+                and prop.target_concept not in target.ancestry
+            ):
+                raise NotAcceptable("reference_target_mismatch")
+            return V(instance_id(value), T.CONCEPT_INSTANCE)
+        kind = prop.property_type
+        if kind is T.UNKNOWN:
+            kind = {str: T.STRING, bool: T.BOOLEAN, int: T.NUMBER, float: T.NUMBER}.get(
+                type(value)
+            )
+            if kind is None:
+                raise NotAcceptable("invalid_value")
+            if type(value) is int and not -(1 << 63) <= value < (1 << 63):
+                kind = T.BIGINT
+        try:
+            return V(value, kind)
+        except NotAcceptable as error:
+            if kind is T.NUMBER and type(value) is int:
+                raise NotAcceptable(
+                    "number_overflow", "Use a bigint property for this integer"
+                ) from error
+            raise
+
+    def _encode_field(self, prop, value):
+        if prop.shape not in _MANY:
+            return {QueryKey(None): self._encode_scalar(prop, value)}
+        if prop.shape.endswith("list"):
+            if not isinstance(value, (list, tuple)):
+                raise NotAcceptable("invalid_list")
+            pairs = enumerate(value)
+        else:
+            if not isinstance(value, Mapping):
+                raise NotAcceptable("invalid_map")
+            pairs = value.items()
+        result = {}
+        for key, item in pairs:
+            selector = QueryKey(key)
+            if selector.value is None:
+                raise NotAcceptable("no_entry_key")
+            encoded = self._encode_scalar(prop, item)
+            if encoded is _REMOVE:
+                raise NotAcceptable("absent_collection_entry")
+            result[selector] = encoded
+        return result
+
+    def transaction(self):
+        return Transaction(self)
+
+    def at(self, version):
+        return ObjectHandle(self._backend.at(version))
+
+    def create_handle(self, mode):
+        return ObjectHandle(self._backend.create_handle(mode))
+
+    def define(self, declaration, *, name=None):
+        """Create/check a concept from class annotations in the caller's transaction.
+
+        str/int/float/bool annotations declare scalar fields; int means bigint.
+        List/map/reference declarations remain expressible as ordinary metadata.
+        """
+        self._writable()
+        from typing import get_type_hints
+
+        if not isinstance(declaration, type):
+            raise NotAcceptable("not_python_class")
+        concept_name = name or declaration.__name__
+        try:
+            concept = self.get_concept(concept_name)
+        except NotThere:
+            concept = self.create("concept", name=concept_name)
+        for field, annotation in get_type_hints(declaration).items():
+            kind = {str: T.STRING, int: T.BIGINT, float: T.NUMBER, bool: T.BOOLEAN}.get(
+                annotation
+            )
+            if kind is None:
+                raise NotAcceptable("unsupported_annotation", field)
+            if field not in concept.properties:
+                concept.properties[field] = self.create(
+                    "property", name=field, property_type=kind.value, required=False
+                )
+            elif concept.properties[field].property_type != kind.value:
+                raise NotAcceptable("declaration_type_mismatch", field)
+        return concept
+
+
+class _State:
+    def __init__(self, owner, identity, facts):
+        self.owner, self.identity, self.facts = owner, identity, facts
+        self.cache = {}
+        self.working = {}
+        self.initial = {}
+        self.staged = {}
+        self.invalid = False
+
+    def _alive(self):
+        if self.invalid:
+            raise NotThere("rolled_back_instance")
+        if self.owner._backend.is_closed():
+            raise NotAllowed("storage_closed")
+
+    def _reading(self, name, prop, committed):
+        if self.invalid:
+            raise NotThere("rolled_back_instance")
+        key = name, committed
+        result = self.owner._backend.reading(
+            self.identity,
+            prop.storage_name,
+            cached=self.cache.get(key),
+            entries=prop.shape in _MANY,
+            committed=committed,
+        )
+        actual = result.metadata.concept_id
+        if (
+            actual in result.metadata.descriptors
+            and _hierarchy_key(actual, result.metadata.descriptors)
+            != self.facts.signature
+        ):
+            raise NotAllowed(
+                "definition_changed",
+                "Look this instance up again after its definition changes",
+            )
+        self.cache[key] = result
+        return result
+
+    def _reference(self, metadata, *, committed):
+        target = self.owner._wrap(metadata)
+        return current(target) if committed else target
+
+    def _decode(self, reading, prop, committed):
+        if prop.shape in _MANY:
+            pairs = []
+            for key, value in reading.entries:
+                entry = (
+                    self._reference(reading.references[key], committed=committed)
+                    if key in reading.references
+                    else value.value
+                )
+                pairs.append((key, entry))
+            if prop.shape.endswith("list"):
+                if any(key.kind != "integer" or key.value < 0 for key, _ in pairs):
+                    raise NotAcceptable("invalid_list_index")
+                return [value for _, value in sorted(pairs, key=lambda pair: pair[0])]
+            return KeyMap(pairs)
+        value = (
+            reading.value if reading.value is not None else reading.definition.default
+        )
+        if value is None:
+            return None
+        if reading.reference is not None:
+            return self._reference(reading.reference, committed=committed)
+        return value.value
+
+    def _mutable(self):
+        return self.owner._transaction is not None and self.owner._transaction.active
+
+    def read(self, name, *, committed=False):
+        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
+        if not committed and name in self.working:
+            self._alive()
+            value = self.working[name]
+        else:
+            reading = self._reading(name, prop, committed)
+            value = self._decode(reading, prop, committed)
+            if not committed and self._mutable() and prop.shape in _MANY:
+                self._touch(name, prop, reading)
+                self.working[name] = value
+        if prop.shape in _MANY:
+            if prop.shape.endswith("list"):
+                return value if self._mutable() and not committed else tuple(value)
+            return (
+                value
+                if self._mutable() and not committed
+                else KeyMap(value, writable=False)
+            )
+        return value
+
+    def _touch(self, name, prop, reading):
+        if name not in self.initial:
+            baseline = (
+                dict(reading.entries)
+                if prop.shape in _MANY
+                else {
+                    QueryKey(None): reading.value
+                    if reading.value is not None
+                    else _REMOVE
+                }
+            )
+            self.initial[name] = baseline
+            self.staged[name] = dict(baseline)
+        self.owner._transaction.participants[id(self)] = self
+
+    def set(self, name, value):
+        self.owner._writable()
+        self._alive()
+        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
+        self.owner._encode_field(prop, value)
+        if name not in self.initial:
+            self._touch(name, prop, self._reading(name, prop, False))
+        if prop.shape.endswith("list"):
+            value = list(value)
+        elif prop.shape.endswith("map"):
+            value = KeyMap(value, guard=self.owner._writable)
+        elif (
+            prop.property_type is T.CONCEPT_INSTANCE
+            and value is not None
+            and (
+                value._state.owner is not self.owner
+                or isinstance(value._state, _CurrentState)
+            )
+        ):
+            value = self.owner.get(instance_id(value))
+        self.working[name] = value
+
+    def changes(self):
+        result = []
+        desired = {}
+        for prop in self.facts.properties.values():
+            name = prop.storage_name
+            if name not in self.working:
+                continue
+            values = self.owner._encode_field(prop, self.working[name])
+            desired[name] = values
+            previous = self.staged[name]
+            for key in dict.fromkeys((*previous, *values)):
+                old, new = previous.get(key, _REMOVE), values.get(key, _REMOVE)
+                if old is new or old == new:
+                    continue
+                result.append((name, key, new))
+        return result, desired
+
+    def clear(self):
+        self.working.clear()
+        self.initial.clear()
+        self.staged.clear()
+        self.cache.clear()
+
+
+class _CurrentState:
+    def __init__(self, state):
+        self.state = state
+        self.owner = state.owner
+        self.identity = state.identity
+
+    def read(self, name):
+        return self.state.read(name, committed=True)
+
+    def set(self, name, value):
+        raise NotAllowed("current_read_only")
+
+
+class Transaction:
+    def __init__(self, owner):
+        self.owner = owner
+        self.active = False
+        self.change_number = None
+        self.participants = {}
+        self.created = []
+
+    def __enter__(self):
+        if self.owner._transaction is not None or self.active:
+            raise NotAllowed("transaction_open")
+        if self.owner._fixed or self.owner._stale:
+            raise NotAllowed("fixed" if self.owner._fixed else "stale_after_io_failure")
+        self.owner._backend.start_transaction()
+        self.owner._transaction = self
+        self.active = True
+        return self
+
+    def _flush(self):
+        self.owner._writable()
+        prepared = [(state, *state.changes()) for state in self.participants.values()]
+        operations = [
+            (state, name, key, value)
+            for state, changes, _ in prepared
+            for name, key, value in changes
+        ]
+
+        def priority(item):
+            _, name, _, value = item
+            if name == "default" and value is _REMOVE:
+                return 0
+            if name == "property_type":
+                return 1
+            if name == "default":
+                return 3
+            return 4 if name in {"properties", "extends"} else 2
+
+        # Remove an existing default before a same-transaction type revision.
+        for state, changes, _ in prepared:
+            if (
+                any(name == "property_type" for name, _, _ in changes)
+                and "default" in state.working
+            ):
+                self.owner._backend.get_instance(state.identity).remove_property(
+                    "default"
+                )
+        for state, name, key, value in sorted(operations, key=priority):
+            instance = self.owner._backend.get_instance(state.identity)
+            if value is _REMOVE:
+                if key.value is None:
+                    instance.remove_property(name)
+                else:
+                    instance.remove_keyed_property(name, key)
+            else:
+                instance.set_keyed_property(name, key, value)
+        for state, _, desired in prepared:
+            state.staged.update(
+                {name: dict(values) for name, values in desired.items()}
+            )
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            if exc is not None:
+                self._discard(exc)
+                return False
+            try:
+                self._flush()
+                self.change_number = self.owner._backend.commit()
+            except OSError:
+                self.owner._stale = True
+                raise
+            except BaseException as error:
+                self._discard(error)
+                raise
+            else:
+                self._clear()
+        finally:
+            self.active = False
+            self.owner._transaction = None
+        return False
+
+    def _clear(self):
+        for state in self.participants.values():
+            state.clear()
+
+    def _discard(self, original):
+        try:
+            if self.owner._backend.in_transaction():
+                self.owner._backend.rollback()
+        except BaseException as error:  # noqa: BLE001 -- cleanup must preserve the original body/commit exception
+            original.add_note(f"Rollback also failed: {type(error).__name__}: {error}")
+        finally:
+            self._clear()
+            for obj in self.created:
+                obj._state.invalid = True
+
+
+from .query import query  # noqa: F401 -- public convenience export retained from the probe

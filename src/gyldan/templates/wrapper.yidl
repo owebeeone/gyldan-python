@@ -1,0 +1,71 @@
+module gyldan.python.objects
+export concept ObjectGenerator
+
+concept ObjectGenerator {
+    property ClassName: str
+    property FieldName: str
+    property FieldKey: str
+    property FieldOrder: int
+    record ClassDefinition { ClassName }
+    record FieldDefinition { FieldName FieldKey FieldOrder }
+    collection Classes: ClassDefinition identity ClassName single
+    collection Fields: FieldDefinition identity FieldName many
+
+    resource ModuleRoot = code $[
+        astichi_hole(factory)
+    ]$ {}
+
+    resource FactoryShell = template $[
+        def build_concept_class(_bases):
+            class class_name__astichi_arg__(*_bases):
+                __slots__ = ()
+                astichi_hole(properties)
+            return class_name__astichi_arg__
+    ]$ { keep build_concept_class, _bases, __slots__ }
+
+    resource FieldProperty = template $[
+        @_property
+        def getter_name__astichi_arg__(self):
+            return self._state.read(astichi_bind_external(field_key))
+
+        @setter_target__astichi_arg__.setter
+        def setter_name__astichi_arg__(self, value):
+            self._state.set(astichi_bind_external(field_key), value)
+    ]$ { keep self, value, _property }
+
+    resource EmptyStatement = template `pass`
+    contribution FactoryContribution = FactoryProduction {
+        target factory { build /Root }
+    }
+    contribution EmptyPropertyContribution = EmptyStatement {
+        target properties { build /ClassDef }
+    }
+    contribution PropertyContribution = FieldProperty {
+        index FieldOrder
+        order FieldOrder
+        target properties { build /ClassDef }
+        ident getter_name = FieldName
+        ident setter_target = FieldName
+        ident setter_name = FieldName
+        external field_key = FieldKey
+    }
+    matcher Factories(concept: Classes) -> contribution {
+        default -> FactoryContribution
+    }
+    matcher EmptyProperties(concept: Classes) -> contribution {
+        default -> EmptyPropertyContribution
+    }
+    matcher Properties(field: Fields) -> contribution {
+        default -> PropertyContribution
+    }
+    production WrapperModule -> composable {
+        root Root = ModuleRoot
+        apply factories from concept: Classes using Factories
+    }
+    production FactoryProduction(concept: Classes) -> composable {
+        root ClassDef = FactoryShell { ident class_name = ClassName }
+        apply empty using EmptyProperties
+        apply properties from field: Fields using Properties
+    }
+    assembly ObjectWrapper = WrapperModule
+}
