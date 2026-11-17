@@ -13,6 +13,7 @@ from gyldan_core import (
     NotAllowed,
     NotThere,
     QueryKey,
+    StagingIOError,
 )
 from gyldan_core import (
     PropertyType as T,
@@ -22,6 +23,7 @@ from gyldan_core import (
 )
 
 from .generation import ClassFacts, class_facts, factory, property_facts, signature
+from .collections import ListView, MapView
 from .keys import KeyMap
 
 _REMOVE = object()
@@ -141,6 +143,8 @@ class ObjectHandle:
             raise NotAllowed("no_transaction")
         if self._backend.is_closed():
             raise NotAllowed("handle_closed")
+        if self._transaction.failure is not None:
+            raise self._transaction.failure
 
     def create(self, concept, **properties):
         self._writable()
@@ -164,9 +168,13 @@ class ObjectHandle:
             )
         definition = self._backend.get_instance(identity)
         builder = definition.get_concept_builder(name)
-        for storage_name, key, value in encoded:
-            builder.set_keyed_property(storage_name, key.value, value)
-        created = builder.build()
+        try:
+            for storage_name, key, value in encoded:
+                builder.set_keyed_property(storage_name, key.value, value)
+            created = builder.build()
+        except StagingIOError as error:
+            self._transaction._staging_failed(error)
+            raise
         result = self.get(created)
         self._transaction.created.append(result)
         return result
@@ -225,7 +233,7 @@ class ObjectHandle:
         if prop.shape not in _MANY:
             return {QueryKey(None): self._encode_scalar(prop, value)}
         if prop.shape.endswith("list"):
-            if not isinstance(value, (list, tuple)):
+            if not isinstance(value, (list, tuple, ListView)):
                 raise NotAcceptable("invalid_list")
             pairs = enumerate(value)
         else:
@@ -299,6 +307,7 @@ class _State:
         self.initial = {}
         self.staged = {}
         self.invalid = False
+        self.collections = {}
 
     def _alive(self):
         if self.invalid:
@@ -359,9 +368,10 @@ class _State:
         return value.value
 
     def _mutable(self):
-        return self.owner._transaction is not None and self.owner._transaction.active
+        tx = self.owner._transaction
+        return tx is not None and tx.active and tx.failure is None
 
-    def read(self, name, *, committed=False):
+    def _value(self, name, *, committed=False):
         prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
         if not committed and name in self.working:
             self._alive()
@@ -372,14 +382,20 @@ class _State:
             if not committed and self._mutable() and prop.shape in _MANY:
                 self._touch(name, prop, reading)
                 self.working[name] = value
+        return value
+
+    def read(self, name, *, committed=False):
+        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
+        value = self._value(name, committed=committed)
         if prop.shape in _MANY:
+            if self._mutable() and not committed:
+                if name not in self.collections:
+                    view = ListView if prop.shape.endswith("list") else MapView
+                    self.collections[name] = view(self, name)
+                return self.collections[name]
             if prop.shape.endswith("list"):
-                return value if self._mutable() and not committed else tuple(value)
-            return (
-                value
-                if self._mutable() and not committed
-                else KeyMap(value, writable=False)
-            )
+                return tuple(value)
+            return KeyMap(value, writable=False)
         return value
 
     def _touch(self, name, prop, reading):
@@ -463,6 +479,7 @@ class Transaction:
         self.change_number = None
         self.participants = {}
         self.created = []
+        self.failure = None
 
     def __enter__(self):
         if self.owner._transaction is not None or self.active:
@@ -476,6 +493,13 @@ class Transaction:
 
     def _flush(self):
         self.owner._writable()
+        try:
+            self._apply_changes()
+        except StagingIOError as error:
+            self._staging_failed(error)
+            raise
+
+    def _apply_changes(self):
         prepared = [(state, *state.changes()) for state in self.participants.values()]
         operations = [
             (state, name, key, value)
@@ -518,12 +542,19 @@ class Transaction:
 
     def __exit__(self, exc_type, exc, traceback):
         try:
+            if isinstance(exc, StagingIOError):
+                self._staging_failed(exc)
+            if self.failure is not None:
+                self._end_failed()
             if exc is not None:
                 self._discard(exc)
                 return False
             try:
                 self._flush()
                 self.change_number = self.owner._backend.commit()
+            except StagingIOError as error:
+                self._staging_failed(error)
+                self._end_failed()
             except OSError:
                 self.owner._stale = True
                 raise
@@ -536,6 +567,29 @@ class Transaction:
             self.active = False
             self.owner._transaction = None
         return False
+
+    def _staging_failed(self, error):
+        if self.failure is None:
+            self.failure = error
+            # Include cold/non-participating objects: their cached readings may
+            # refer to an earlier query flush from this same transaction.
+            for obj in self.owner._instances.values():
+                obj._state.clear()
+            for obj in self.created:
+                obj._state.invalid = True
+
+    def _end_failed(self):
+        # Consult the provider first so closed/forked sessions retain their
+        # guard precedence over a saved transaction error.
+        if self.owner._backend.is_closed():
+            raise NotAllowed("storage_closed")
+        try:
+            if self.owner._backend.in_transaction():
+                self.owner._backend.rollback()
+        except BaseException as error:  # noqa: BLE001 -- preserve the original staging cause
+            if error is not self.failure:
+                self.failure.add_note(f"Transaction cleanup also failed: {type(error).__name__}: {error}")
+        raise self.failure
 
     def _clear(self):
         for state in self.participants.values():
