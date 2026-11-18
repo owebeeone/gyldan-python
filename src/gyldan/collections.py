@@ -4,13 +4,13 @@ from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
 
 
 class ListView(MutableSequence):
-    def __init__(self, state, name):
-        self._state, self._name = state, name
+    def __init__(self, state, prop):
+        self._state, self._prop = state, prop
 
     def _values(self, *, writing=False):
         if writing:
             self._state.owner._writable()
-        return self._state._value(self._name)
+        return self._state._value(self._prop.storage_name)
 
     def __len__(self):
         return len(self._values())
@@ -19,13 +19,19 @@ class ListView(MutableSequence):
         return self._values()[index]
 
     def __setitem__(self, index, value):
-        self._values(writing=True)[index] = value
+        values = self._values(writing=True)
+        if isinstance(index, slice):
+            value = [self._state._collection_entry(self._prop, item) for item in value]
+        else:
+            value = self._state._collection_entry(self._prop, value)
+        values[index] = value
 
     def __delitem__(self, index):
         del self._values(writing=True)[index]
 
     def insert(self, index, value):
-        self._values(writing=True).insert(index, value)
+        values = self._values(writing=True)
+        values.insert(index, self._state._collection_entry(self._prop, value))
 
     def sort(self, *, key=None, reverse=False):
         self._values(writing=True).sort(key=key, reverse=reverse)
@@ -57,13 +63,13 @@ class ListView(MutableSequence):
 
 
 class MapView(MutableMapping):
-    def __init__(self, state, name):
-        self._state, self._name = state, name
+    def __init__(self, state, prop):
+        self._state, self._prop = state, prop
 
     def _values(self, *, writing=False):
         if writing:
             self._state.owner._writable()
-        return self._state._value(self._name)
+        return self._state._value(self._prop.storage_name)
 
     def __len__(self):
         return len(self._values())
@@ -75,7 +81,8 @@ class MapView(MutableMapping):
         return self._values()[key]
 
     def __setitem__(self, key, value):
-        self._values(writing=True)[key] = value
+        values = self._values(writing=True)
+        values[key] = self._state._collection_entry(self._prop, value)
 
     def __delitem__(self, key):
         del self._values(writing=True)[key]

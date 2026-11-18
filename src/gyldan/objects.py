@@ -343,6 +343,20 @@ class _State:
         target = self.owner._wrap(metadata)
         return current(target) if committed else target
 
+    def _rebind_reference(self, value):
+        if value is not None and (
+            value._state.owner is not self.owner
+            or isinstance(value._state, _CurrentState)
+        ):
+            return self.owner.get(instance_id(value))
+        return value
+
+    def _collection_entry(self, prop, value):
+        if prop.property_type is T.CONCEPT_INSTANCE:
+            self.owner._encode_scalar(prop, value)
+            return self._rebind_reference(value)
+        return value
+
     def _decode(self, reading, prop, committed):
         if prop.shape in _MANY:
             pairs = []
@@ -391,7 +405,7 @@ class _State:
             if self._mutable() and not committed:
                 if name not in self.collections:
                     view = ListView if prop.shape.endswith("list") else MapView
-                    self.collections[name] = view(self, name)
+                    self.collections[name] = view(self, prop)
                 return self.collections[name]
             if prop.shape.endswith("list"):
                 return tuple(value)
@@ -418,21 +432,23 @@ class _State:
         self._alive()
         prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
         self.owner._encode_field(prop, value)
+        is_reference = prop.property_type is T.CONCEPT_INSTANCE
+        if prop.shape.endswith("list"):
+            value = (
+                [self._rebind_reference(item) for item in value]
+                if is_reference
+                else list(value)
+            )
+        elif prop.shape.endswith("map"):
+            if is_reference:
+                value = (
+                    (key, self._rebind_reference(item)) for key, item in value.items()
+                )
+            value = KeyMap(value, guard=self.owner._writable)
+        elif is_reference:
+            value = self._rebind_reference(value)
         if name not in self.initial:
             self._touch(name, prop, self._reading(name, prop, False))
-        if prop.shape.endswith("list"):
-            value = list(value)
-        elif prop.shape.endswith("map"):
-            value = KeyMap(value, guard=self.owner._writable)
-        elif (
-            prop.property_type is T.CONCEPT_INSTANCE
-            and value is not None
-            and (
-                value._state.owner is not self.owner
-                or isinstance(value._state, _CurrentState)
-            )
-        ):
-            value = self.owner.get(instance_id(value))
         self.working[name] = value
 
     def changes(self):

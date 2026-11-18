@@ -48,6 +48,14 @@ def world():
             shape="list",
             target_concept=person,
         )
+        book.properties["contributors"] = objects.create(
+            "property",
+            name="contributors",
+            property_type="concept_instance",
+            required=False,
+            shape="map",
+            target_concept=person,
+        )
     with objects.transaction():
         frank = objects.create("Person", name="Frank")
         jane = objects.create("Person", name="Jane")

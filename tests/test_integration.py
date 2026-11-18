@@ -245,6 +245,38 @@ def test_assignment_rebinds_same_database_references_to_owner_handle(world):
     assert dune.author is frank
 
 
+@pytest.mark.parametrize("in_place", [False, True])
+def test_reference_collection_writes_follow_owner_view(world, in_place):
+    _, _, h, _, dune, _, _, frank, jane = world
+    child = h.create_handle(HandleEnum.OVERLAY)
+    child_frank = child.get(instance_id(frank))
+    with child.transaction():
+        child_frank.name = "Child Frank"
+    assert child_frank.name == "Child Frank"
+    assert frank.name == "Frank"
+
+    with h.transaction():
+        if in_place:
+            dune.editors.append(child_frank)
+            assert dune.editors[0] is frank
+            dune.editors[0] = current(child_frank)
+            assert dune.editors[0] is frank
+            dune.editors[:] = [child_frank, None]
+            dune.contributors[True] = current(child_frank)
+            dune.contributors[1] = jane
+        else:
+            dune.editors = [child_frank, None]
+            dune.contributors = KeyMap([(True, child_frank), (1, jane)])
+        assert dune.editors[0] is frank and dune.editors[0].name == "Frank"
+        assert dune.editors[1] is None
+        assert dune.contributors[True] is frank
+        assert dune.contributors[1] is jane
+
+    assert dune.editors == (frank, None)
+    assert dune.contributors[True] is frank
+    assert dune.contributors[1] is jane
+
+
 def test_compiled_template_provenance_matches_sources():
     root = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location(
