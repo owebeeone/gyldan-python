@@ -26,8 +26,8 @@ class LibraryCase(unittest.TestCase):
             book.properties["read"] = self.prop("read", "boolean")
             book.properties["tags"] = self.prop("tags", "string", shape="list")
             book.properties["ratings"] = self.prop("ratings", "number", shape="map")
-            book.properties["isbn-13"] = self.prop(
-                "isbn-13", "string", python_name="isbn"
+            book.properties["isbn_13"] = self.prop(
+                "isbn_13", "string", python_name="isbn"
             )
             book.properties["serial"] = self.prop("serial", "bigint")
         with self.handle.transaction():

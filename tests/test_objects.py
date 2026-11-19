@@ -7,6 +7,7 @@ from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
 from gyldan_core import HandleEnum, NotAcceptable, NotAllowed, NotThere
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
+from gyldan_core.validation import value as subject
 from gyldan_testing import MemoryStorage
 
 
@@ -81,6 +82,49 @@ def test_query_flush_then_revert_restores_provider_noop(world):
     assert root.get_instance(instance_id(dune)).get_property("title") == V(
         "Dune", T.STRING
     )
+
+
+def test_revert_after_caught_query_flush_refusal_restores_all_staged_edits(world):
+    _, root, h, _, dune, emma, _, _, _ = world
+    root.start_transaction()
+    root.get_concept("Book").define_property(
+        "pages", T.NUMBER, False, validator=subject >= 0
+    )
+    root.commit()
+    before = h.get_version()
+    record = root.get_instance(instance_id(dune))
+    with h.transaction() as tx:
+        dune.title = "changed"
+        removed_tag = dune.tags.pop()
+        emma.pages = -1
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            query(type(dune)).first()
+        assert record.get_property("title") == V("changed", T.STRING)
+        assert record.get_property_keys("tags") == (QueryKey(0),)
+        dune.title = "Dune"
+        dune.tags.append(removed_tag)
+        emma.pages = 474.0
+    assert tx.change_number == before.layers[0].change_number
+    assert record.get_property("title") == V("Dune", T.STRING)
+    assert dune.tags == ("sf", "classic")
+
+
+def test_revert_after_refused_type_change_restores_staged_default_removal(world):
+    _, root, h, book, dune, _, blank, _, _ = world
+    title = book.properties["title"]
+    definition = root.get_instance(instance_id(title))
+    before = h.get_version()
+    with h.transaction() as tx:
+        title.default = "untitled"
+        title.property_type = "invalid"
+        with pytest.raises(NotAcceptable, match="invalid_property_type"):
+            query(type(dune)).first()
+        with pytest.raises(NotThere):
+            definition.get_property("default")
+        title.property_type = "string"
+    assert tx.change_number == before.layers[0].change_number
+    assert definition.get_property("default") == V("untitled", T.STRING)
+    assert blank.title == "untitled"
 
 
 def test_rollback_after_query_flush_discards_local_and_provider_edits(world):

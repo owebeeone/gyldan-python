@@ -392,9 +392,11 @@ leaves the transaction uncommitted.
 A query flush writes pending edits into the existing backend transaction,
 without committing. Retain the local overlay and track what is staged
 separately, so later edits are still committed correctly and commit I/O failure
-can retain all values. If an edit is returned to its initial value after an
-earlier query flush, staging must restore the provider's transaction state;
-final no-op detection must not leave the earlier flushed value behind.
+can retain all values. Record each successful provider edit as it happens.
+If a later edit is refused and the caller catches the error, a retry or
+reversion starts from the edits the provider already accepted. Returning all
+edits to their initial values restores the provider's transaction state before
+final no-op detection.
 
 One transaction may be open per handle; independent handles may transact at
 once. Normal exit flushes and commits once; the context result contains the

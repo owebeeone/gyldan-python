@@ -180,27 +180,32 @@ def test_generation_invalid_names_aliases_and_source_stability():
     store = MemoryStorage()
     h = ObjectHandle(store.get_handle("root"))
     with h.transaction():
-        concept = h.create("concept", name="line-item", python_name="LineItem")
-        concept.properties["due-date"] = h.create(
+        concept = h.create("concept", name="line_item", python_name="LineItem")
+        concept.properties["dueDate"] = h.create(
             "property",
-            name="due-date",
+            name="dueDate",
             property_type="string",
             required=False,
             python_name="due_date",
         )
-    cls = h.get_class("line-item")
+    cls = h.get_class("line_item")
     assert cls.__name__ == "LineItem"
     graph = h._backend.schema(instance_id(concept))
     props = property_facts(graph[instance_id(concept)], graph)
+    assert props["due_date"].storage_name == "dueDate"
     first = generate_source("LineItem", props)
     assert first == generate_source("LineItem", props)
     assert isinstance(ast.parse(first), ast.Module)
     with h.transaction():
-        concept.properties["bad-name"] = h.create(
-            "property", name="bad-name", property_type="string", required=False
+        concept.properties["bad_name"] = h.create(
+            "property",
+            name="bad_name",
+            property_type="string",
+            required=False,
+            python_name="bad-name",
         )
-    with pytest.raises(NotAcceptable, match="property bad-name"):
-        h.get_class("line-item")
+    with pytest.raises(NotAcceptable, match="property bad_name"):
+        h.get_class("line_item")
 
 
 def test_bad_create_is_atomic_and_prior_edits_remain(world):

@@ -453,20 +453,31 @@ class _State:
 
     def changes(self):
         result = []
-        desired = {}
+        desired_default = {}
         for prop in self.facts.properties.values():
             name = prop.storage_name
             if name not in self.working:
                 continue
             values = self.owner._encode_field(prop, self.working[name])
-            desired[name] = values
+            if name == "default":
+                desired_default = values
             previous = self.staged[name]
             for key in dict.fromkeys((*previous, *values)):
                 old, new = previous.get(key, _REMOVE), values.get(key, _REMOVE)
                 if old is new or old == new:
                     continue
                 result.append((name, key, new))
-        return result, desired
+
+        if desired_default and any(name == "property_type" for name, _, _ in result):
+            key = QueryKey(None)
+            old = self.staged["default"].get(key, _REMOVE)
+            new = desired_default.get(key, _REMOVE)
+            if old is not _REMOVE and new is not _REMOVE:
+                # A type revision must go between removing and restoring the default.
+                result.append(("default", key, _REMOVE))
+                if old == new:
+                    result.append(("default", key, new))
+        return result
 
     def clear(self):
         self.working.clear()
@@ -526,11 +537,10 @@ class Transaction:
             raise
 
     def _apply_changes(self):
-        prepared = [(state, *state.changes()) for state in self.participants.values()]
         operations = [
             (state, name, key, value)
-            for state, changes, _ in prepared
-            for name, key, value in changes
+            for state in self.participants.values()
+            for name, key, value in state.changes()
         ]
 
         def priority(item):
@@ -543,15 +553,8 @@ class Transaction:
                 return 3
             return 4 if name in {"properties", "extends"} else 2
 
-        # Remove an existing default before a same-transaction type revision.
-        for state, changes, _ in prepared:
-            if (
-                any(name == "property_type" for name, _, _ in changes)
-                and "default" in state.working
-            ):
-                self.owner._backend.get_instance(state.identity).remove_property(
-                    "default"
-                )
+        # A later edit may be refused. Record each successful provider mutation
+        # so a retry or reversion starts from the edits the provider has accepted.
         for state, name, key, value in sorted(operations, key=priority):
             instance = self.owner._backend.get_instance(state.identity)
             if value is _REMOVE:
@@ -559,12 +562,10 @@ class Transaction:
                     instance.remove_property(name)
                 else:
                     instance.remove_keyed_property(name, key)
+                state.staged[name].pop(key, None)
             else:
                 instance.set_keyed_property(name, key, value)
-        for state, _, desired in prepared:
-            state.staged.update(
-                {name: dict(values) for name, values in desired.items()}
-            )
+                state.staged[name][key] = value
 
     def __exit__(self, exc_type, exc, traceback):
         try:
