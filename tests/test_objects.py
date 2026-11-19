@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
-from gyldan_core import HandleEnum, NotAcceptable, NotAllowed, NotThere
+from gyldan_core import HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyKey
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 from gyldan_core.validation import value as subject
@@ -66,6 +66,44 @@ def test_in_place_lists_maps_tagged_keys_and_removals(world):
     )
     with pytest.raises(NotAllowed):
         dune.ratings[1] = 0
+
+
+@pytest.mark.parametrize("flush", [False, True])
+def test_read_of_sparse_list_preserves_stored_positions(world, flush):
+    _, root, h, _, dune, _, _, _, _ = world
+    identity = instance_id(dune)
+    child = root.create_handle(HandleEnum.OVERLAY)
+    child.start_transaction()
+    child.get_instance(identity).set_keyed_property("tags", 3, V("last", T.STRING))
+    child.commit()
+    child.merge_to_parent({PropertyKey(identity, "tags", 3)})
+
+    stored = root.get_instance(identity)
+    sparse_keys = (QueryKey(0), QueryKey(1), QueryKey(3))
+    assert stored.get_property_keys("tags") == sparse_keys
+    before = h.get_version()
+    books = query(type(dune))
+    matching = books.where(books.title == "Dune")
+
+    with h.transaction() as tx:
+        tags = dune.tags
+        assert list(tags) == ["sf", "classic", "last"]
+        if flush:
+            assert matching.first() is dune
+            assert stored.get_property_keys("tags") == sparse_keys
+    assert h.get_version() == before
+    assert tx.change_number == before.layers[0].change_number
+    assert stored.get_property_keys("tags") == sparse_keys
+
+    # A retained view still edits the collection in a later transaction.
+    with h.transaction() as tx:
+        tags.append("temporary")
+        assert matching.first() is dune
+        assert stored.get_property_keys("tags") == tuple(QueryKey(i) for i in range(4))
+        tags.pop()
+    assert h.get_version() == before
+    assert tx.change_number == before.layers[0].change_number
+    assert stored.get_property_keys("tags") == sparse_keys
 
 
 def test_query_flush_then_revert_restores_provider_noop(world):
