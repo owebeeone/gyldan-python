@@ -459,6 +459,17 @@ class _State:
             if name not in self.working:
                 continue
             values = self.owner._encode_field(prop, self.working[name])
+            if prop.shape.endswith("list"):
+                original = self.initial[name]
+                if (
+                    len(values) == len(original)
+                    and values.keys() != original.keys()
+                    and all(key.kind == "integer" and key.value >= 0 for key in original)
+                    and list(values.values()) == [original[key] for key in sorted(original)]
+                ):
+                    # Compact list views preserve the stored positions when their
+                    # typed values are unchanged, including after a flushed edit.
+                    values = original
             if name == "default":
                 desired_default = values
             previous = self.staged[name]
