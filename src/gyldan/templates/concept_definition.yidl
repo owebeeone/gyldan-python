@@ -1,0 +1,45 @@
+module gyldan.python.concept_definition
+export concept ConceptDefinitions
+
+concept ConceptDefinitions {
+    property Name: str
+    # Existing definition UUID when read from a handle, empty for a declaration.
+    property Identity: str = ""
+    property PythonName: str = ""
+    # Tuples of direct parent concept names and locally declared PropertyDefinitions.
+    property Parents: object = ()
+    property Properties: object = ()
+
+    property PropertyType: str
+    property Required: bool = False
+    # A Core Py PropertyValue, including a typed null, or None for no default.
+    property Default: object = None
+    property Shape: str = ""
+    property ElementType: str = ""
+    property ValueType: str = ""
+    # A concept name resolved by the handle, including the declaring concept's own name.
+    property TargetConcept: str = ""
+    property Validator: str = ""
+
+    record ConceptDefinition {
+        Name
+        Identity
+        PythonName
+        Parents
+        Properties
+    }
+
+    record PropertyDefinition {
+        Name
+        PropertyType
+        Identity
+        PythonName
+        Required
+        Default
+        Shape
+        ElementType
+        ValueType
+        TargetConcept
+        Validator
+    }
+}

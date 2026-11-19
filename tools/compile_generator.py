@@ -10,21 +10,22 @@ from importlib.metadata import version
 from pathlib import Path
 
 from yidl.concept_parser import compile_yidl_files
-from yidl.generation.data_def_sys import emit_concept_runtime_source
+from yidl.generation.data_def_sys import (
+    emit_concept_runtime_source,
+    emit_container_runtime_source,
+)
+
+PACKAGE = Path(__file__).resolve().parents[1] / "src" / "gyldan"
 
 
-def compile_generator():
-    root = Path(__file__).resolve().parents[1] / "src" / "gyldan"
-    sources = {
+def template_sources():
+    return {
         p.name: p.read_text(encoding="utf-8")
-        for p in sorted((root / "templates").glob("*.yidl"))
+        for p in sorted((PACKAGE / "templates").glob("*.yidl"))
     }
-    concept = compile_yidl_files(sources, "wrapper.yidl").concepts["ObjectGenerator"]
-    source = emit_concept_runtime_source(
-        concept.plan.build_data_definition(),
-        resources=concept.resources,
-        assembly_plan=concept,
-    )
+
+
+def with_provenance(sources, source):
     provenance = "".join(
         f"# {name} sha256={hashlib.sha256(text.encode()).hexdigest()}\n"
         for name, text in sources.items()
@@ -37,20 +38,42 @@ def compile_generator():
     )
 
 
+def compile_generator():
+    sources = template_sources()
+    concept = compile_yidl_files(sources, "wrapper.yidl").concepts["ObjectGenerator"]
+    source = emit_concept_runtime_source(
+        concept.plan.build_data_definition(),
+        resources=concept.resources,
+        assembly_plan=concept,
+    )
+    return with_provenance(sources, source)
+
+
+def compile_concept_definitions():
+    entry = "concept_definition.yidl"
+    sources = {entry: template_sources()[entry]}
+    concept = compile_yidl_files(sources, entry).concepts["ConceptDefinitions"]
+    return with_provenance(
+        sources, emit_container_runtime_source(concept.plan.build_data_definition())
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    output = Path(__file__).resolve().parents[1] / "src" / "gyldan" / "_generated.py"
-    source = compile_generator()
-    compile(source, "<object-generator>", "exec", dont_inherit=True)
-    if args.check:
-        if output.read_text(encoding="utf-8") != source:
-            raise SystemExit(
-                "Generated artifact is stale; run tools/compile_generator.py"
-            )
-    else:
-        output.write_text(source, encoding="utf-8", newline="\n")
+    sources = {
+        "_generated.py": compile_generator(),
+        "_concept_definitions.py": compile_concept_definitions(),
+    }
+    for name, source in sources.items():
+        output = PACKAGE / name
+        compile(source, str(output), "exec", dont_inherit=True)
+        if args.check:
+            if not output.is_file() or output.read_text(encoding="utf-8") != source:
+                raise SystemExit(f"{name} is stale; run tools/compile_generator.py")
+        else:
+            output.write_text(source, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":

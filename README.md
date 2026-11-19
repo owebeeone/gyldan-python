@@ -5,21 +5,35 @@ The object layer runs on `gyldan-test-py` without any C++ module. Classes are
 generated from committed concept metadata using released YIDL templates.
 
 ```python
-from gyldan import ObjectHandle, instance_id, query
+from gyldan import ObjectHandle, concept, concept_property, query
 from gyldan_testing import MemoryStorage
 
 database = MemoryStorage()
 handle = ObjectHandle(database.get_handle("example"))
+
+@concept
+class Book:
+    title: str = concept_property(required=True)
+
 with handle.transaction():
-    book = handle.create("concept", name="Book")
-    book.properties["title"] = handle.create(
-        "property", name="title", property_type="string", required=False
-    )
+    handle.define(Book)
 with handle.transaction():
     dune = handle.create("Book", title="Dune")
 q = query(handle.get_class("Book"))
 assert q.where(q.title == "Dune").first() is dune
 ```
+
+Apply a decorated class in a transaction to create its concept or reconcile
+its own fields. An unchanged definition produces no writes. A field omitted
+from a later declaration is detached. A type change must be compatible with
+the values already stored for the field. Supply a validator with
+`concept_property(validator=rule)` to add or replace it.
+
+Subclass a decorated class to express inheritance and install the parent
+first. `@concept(parents=("FolderEntry",))` can refer to a concept already visible
+to the handle. Annotate a property with a declared class for a reference to
+that concept. Set `required=True` when declaring a new field. Create data objects
+through the handle after committing the schema.
 
 The distribution supplies the pure object layer. The separate `gyldan-shared-py`
 plugin exposes native file-backed catalog/session and logging controls; full

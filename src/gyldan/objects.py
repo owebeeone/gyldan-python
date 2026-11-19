@@ -23,6 +23,7 @@ from gyldan_core import (
 )
 
 from .collections import ListView, MapView
+from .concepts import apply_definition, definition_from_class, is_declaration
 from .generation import ClassFacts, class_facts, factory, property_facts, signature
 from .keys import KeyMap
 
@@ -145,6 +146,8 @@ class ObjectHandle:
             raise NotAllowed("handle_closed")
         if self._transaction.failure is not None:
             raise self._transaction.failure
+        if self._transaction._rollback_only is not None:
+            raise self._transaction._rollback_only
 
     def create(self, concept, **properties):
         self._writable()
@@ -162,15 +165,18 @@ class ObjectHandle:
             prop = facts.properties[attribute]
             values = self._encode_field(prop, value)
             encoded.extend(
-                (prop.storage_name, key, payload)
+                (prop.storage_name, key.value, payload)
                 for key, payload in values.items()
                 if payload is not _REMOVE
             )
+        return self._build_instance(identity, name, encoded)
+
+    def _build_instance(self, identity, name, encoded):
         definition = self._backend.get_instance(identity)
         builder = definition.get_concept_builder(name)
         try:
             for storage_name, key, value in encoded:
-                builder.set_keyed_property(storage_name, key.value, value)
+                builder.set_keyed_property(storage_name, key, value)
             created = builder.build()
         except StagingIOError as error:
             self._transaction._staging_failed(error)
@@ -269,12 +275,14 @@ class ObjectHandle:
         )
 
     def define(self, declaration, *, name=None):
-        """Create/check a concept from class annotations in the caller's transaction.
+        """Apply a class declaration in the caller's transaction.
 
-        str/int/float/bool annotations declare scalar fields; int means bigint.
-        List/map/reference declarations remain expressible as ordinary metadata.
+        Decorated classes reconcile their concept's own fields. Plain classes
+        add or check scalar annotations. An int annotation means bigint.
         """
         self._writable()
+        if is_declaration(declaration):
+            return apply_definition(self, definition_from_class(declaration, name=name))
         from typing import get_type_hints
 
         if not isinstance(declaration, type):
@@ -507,6 +515,7 @@ class Transaction:
         self.participants = {}
         self.created = []
         self.failure = None
+        self._rollback_only = None
 
     def __enter__(self):
         if self.owner._transaction is not None or self.active:
@@ -515,6 +524,7 @@ class Transaction:
             raise NotAllowed("fixed" if self.owner._fixed else "stale_after_io_failure")
         self.change_number = None
         self.failure = None
+        self._rollback_only = None
         self.participants.clear()
         self.created.clear()
         try:
@@ -576,6 +586,9 @@ class Transaction:
             if exc is not None:
                 self._discard(exc)
                 return False
+            if self._rollback_only is not None:
+                self._discard(self._rollback_only)
+                raise self._rollback_only
             try:
                 self._flush()
                 self.change_number = self.owner._backend.commit()

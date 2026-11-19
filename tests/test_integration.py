@@ -292,11 +292,14 @@ def test_compiled_template_provenance_matches_sources():
     assert (root / "src" / "gyldan" / "_generated.py").read_text(
         encoding="utf-8"
     ) == driver.compile_generator()
+    assert (root / "src" / "gyldan" / "_concept_definitions.py").read_text(
+        encoding="utf-8"
+    ) == driver.compile_concept_definitions()
 
 
 def test_object_layer_never_uses_provider_private_members():
     root = Path(__file__).resolve().parents[1] / "src" / "gyldan"
-    for name in ("objects.py", "query.py", "folders.py"):
+    for name in ("objects.py", "query.py", "folders.py", "concepts.py"):
         source = (root / name).read_text(encoding="utf-8")
         assert "._storage" not in source and "._native" not in source
         assert "gyldan_testing" not in source

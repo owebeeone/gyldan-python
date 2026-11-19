@@ -2,6 +2,7 @@
 
 from gyldan_core import HandleEnum, QueryKey
 
+from .concepts import concept, concept_property
 from .keys import KeyMap
 from .logging import disable_logging, enable_logging, enable_logging_in, set_log_level
 from .objects import ObjectHandle, Transaction, current, instance_id
@@ -13,6 +14,8 @@ __all__ = [
     "ObjectHandle",
     "QueryKey",
     "Transaction",
+    "concept",
+    "concept_property",
     "current",
     "disable_logging",
     "enable_logging",

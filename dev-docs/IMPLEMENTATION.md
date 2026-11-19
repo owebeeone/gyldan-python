@@ -27,8 +27,8 @@ mirrored into another scratch directory. Maintained source lives under
 - The maintained YIDL template adapts the probe's generated getter/setter and
   factory pattern. Factory bases provide actual generated-class inheritance,
   including diamond inheritance, while property access delegates to the runtime.
-  `tools/compile_generator.py` records template hashes and both tool versions;
-  qualification checks exact regeneration of `_generated.py`.
+  `tools/compile_generator.py` records template hashes and both tool versions.
+  Qualification checks exact regeneration of the wrapper and definition records.
 - The probe query/folder regressions are ported to Test Py. Additional cases
   cover cold metadata, one-public-read getters, tagged collisions, failed query
   flushes, exact typed changes, stale retention and cache lifetimes.
@@ -97,9 +97,10 @@ introduced. Lists still use ordinary integer positions.
 ## Current boundaries
 
 This implements the metadata-driven object/query/folder path; it does not
-claim the complete native `gyldan-python` requirements. Scalar-annotation class
-declarations are available through `ObjectHandle.define`; richer annotation,
-decorator and two-way declaration synchronization remain further work.
+claim the complete native `gyldan-python` requirements. `ObjectHandle.define`
+accepts decorated scalar and reference declarations and reconciles local field
+additions, removals, type changes and validator additions or replacements.
+This implements the class-to-schema direction of PY-26.
 
 Where the requirements leave a choice open, this version keeps probe-compatible
 behavior or refuses unsafe ambiguity. Retained objects from a structural schema
