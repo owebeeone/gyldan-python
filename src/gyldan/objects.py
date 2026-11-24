@@ -1,7 +1,7 @@
 """Object identities, transactions and typed deltas over public Core Py APIs.
 
 Adapted from the probe's ObjectHandle/WrapperHandle/WrapperTransaction design.
-Provider internals, native imports and the probe's migration hooks are omitted.
+Provider internals and native imports stay outside this module.
 """
 
 import weakref
@@ -21,6 +21,7 @@ from gyldan_core import (
 from gyldan_core import (
     PropertyValue as V,
 )
+from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 
 from .collections import ListView, MapView
 from .concepts import apply_definition, definition_from_class, is_declaration
@@ -65,18 +66,52 @@ def _hierarchy_key(identity, graph, path=()):
     )
 
 
-class ObjectHandle:
-    def __init__(self, handle):
-        self._backend = handle
-        self._scope = handle.database_identity()
-        self._fixed = handle.is_fixed()
-        self._classes = {}
-        self._instances = {}
-        self._transaction = None
-        self._stale = False
+def _encode_nonreference(prop, value):
+    kind = prop.property_type
+    if kind is T.UNKNOWN:
+        kind = {str: T.STRING, bool: T.BOOLEAN, int: T.NUMBER, float: T.NUMBER}.get(
+            type(value)
+        )
+        if kind is None:
+            raise NotAcceptable("invalid_value")
+        if type(value) is int and not -(1 << 63) <= value < (1 << 63):
+            kind = T.BIGINT
+    try:
+        return V(value, kind)
+    except NotAcceptable as error:
+        if kind is T.NUMBER and type(value) is int:
+            raise NotAcceptable(
+                "number_overflow", "Use a bigint property for this integer"
+            ) from error
+        raise
 
-    def get_version(self):
-        return self._backend.get_version()
+def _encode_field(prop, value, encode_scalar):
+    if prop.shape not in _MANY:
+        return {QueryKey(None): encode_scalar(prop, value)}
+    if prop.shape.endswith("list"):
+        if not isinstance(value, (list, tuple, ListView)):
+            raise NotAcceptable("invalid_list")
+        pairs = enumerate(value)
+    else:
+        if not isinstance(value, Mapping):
+            raise NotAcceptable("invalid_map")
+        pairs = value.items()
+    result = {}
+    for key, item in pairs:
+        selector = QueryKey(key)
+        if selector.value is None:
+            raise NotAcceptable("no_entry_key")
+        encoded = encode_scalar(prop, item)
+        if encoded is _REMOVE:
+            raise NotAcceptable("absent_collection_entry")
+        result[selector] = encoded
+    return result
+
+
+class _ClassSpace:
+    def __init__(self, scope):
+        self._scope = scope
+        self._classes = {}
 
     def _class_from_graph(self, identity, graph):
         if identity not in graph:
@@ -102,6 +137,20 @@ class ObjectHandle:
         cls._gyld_facts = ClassFacts(weakref.ref(self), identity, props, ancestry, key)
         self._classes[identity] = key, cls
         return cls
+
+
+class ObjectHandle(_ClassSpace):
+    def __init__(self, handle):
+        self._backend = handle
+        super().__init__(handle.database_identity())
+        self._fixed = handle.is_fixed()
+        self._instances = {}
+        self._migration_runner = None
+        self._transaction = None
+        self._stale = False
+
+    def get_version(self):
+        return self._backend.get_version()
 
     def _wrap(self, metadata):
         if not metadata.class_available:
@@ -136,6 +185,7 @@ class ObjectHandle:
         return self._class_from_graph(identity, self._backend.schema(identity))
 
     def _writable(self):
+        reject_migration_reentry()
         if self._stale:
             raise NotAllowed("stale_after_io_failure")
         if self._fixed:
@@ -217,62 +267,32 @@ class ObjectHandle:
             ):
                 raise NotAcceptable("reference_target_mismatch")
             return V(instance_id(value), T.CONCEPT_INSTANCE)
-        kind = prop.property_type
-        if kind is T.UNKNOWN:
-            kind = {str: T.STRING, bool: T.BOOLEAN, int: T.NUMBER, float: T.NUMBER}.get(
-                type(value)
-            )
-            if kind is None:
-                raise NotAcceptable("invalid_value")
-            if type(value) is int and not -(1 << 63) <= value < (1 << 63):
-                kind = T.BIGINT
-        try:
-            return V(value, kind)
-        except NotAcceptable as error:
-            if kind is T.NUMBER and type(value) is int:
-                raise NotAcceptable(
-                    "number_overflow", "Use a bigint property for this integer"
-                ) from error
-            raise
+        return _encode_nonreference(prop, value)
 
     def _encode_field(self, prop, value):
-        if prop.shape not in _MANY:
-            return {QueryKey(None): self._encode_scalar(prop, value)}
-        if prop.shape.endswith("list"):
-            if not isinstance(value, (list, tuple, ListView)):
-                raise NotAcceptable("invalid_list")
-            pairs = enumerate(value)
-        else:
-            if not isinstance(value, Mapping):
-                raise NotAcceptable("invalid_map")
-            pairs = value.items()
-        result = {}
-        for key, item in pairs:
-            selector = QueryKey(key)
-            if selector.value is None:
-                raise NotAcceptable("no_entry_key")
-            encoded = self._encode_scalar(prop, item)
-            if encoded is _REMOVE:
-                raise NotAcceptable("absent_collection_entry")
-            result[selector] = encoded
-        return result
+        return _encode_field(prop, value, self._encode_scalar)
 
     def transaction(self):
         return Transaction(self)
 
     def at(self, version):
-        return ObjectHandle(self._backend.at(version))
+        view = ObjectHandle(self._backend.at(version))
+        view._migration_runner = self._migration_runner
+        return view
 
     def create_handle(self, mode, *, parents=()):
+        reject_migration_reentry()
         if not isinstance(parents, (tuple, list)) or any(
             not isinstance(p, ObjectHandle) for p in parents
         ):
             raise NotAcceptable("invalid_parents")
-        return ObjectHandle(
+        child = ObjectHandle(
             self._backend.create_handle(
                 mode, parents=tuple(p._backend for p in parents)
             )
         )
+        child._migration_runner = self._migration_runner
+        return child
 
     def define(self, declaration, *, name=None):
         """Apply a class declaration in the caller's transaction.
@@ -401,7 +421,12 @@ class _State:
         else:
             reading = self._reading(name, prop, committed)
             value = self._decode(reading, prop, committed)
-            if not committed and self._mutable() and prop.shape in _MANY:
+            if (
+                not committed
+                and not in_migration_callback()
+                and self._mutable()
+                and prop.shape in _MANY
+            ):
                 self._touch(name, prop, reading)
                 self.working[name] = value
         return value
@@ -529,6 +554,7 @@ class Transaction:
         self._rollback_only = None
 
     def __enter__(self):
+        reject_migration_reentry()
         if self.owner._transaction is not None or self.active:
             raise NotAllowed("transaction_open")
         if self.owner._fixed or self.owner._stale:
@@ -589,6 +615,7 @@ class Transaction:
                 state.staged[name][key] = value
 
     def __exit__(self, exc_type, exc, traceback):
+        reject_migration_reentry()
         try:
             if isinstance(exc, StagingIOError):
                 self._staging_failed(exc)

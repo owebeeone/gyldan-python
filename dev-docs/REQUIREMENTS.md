@@ -604,34 +604,39 @@ gyldan-python is gyldan for Python programs. It has two parts:
 
 ### Migrations
 
-- **PY-30.** *Later.* A change to a concept's definition is made inside a block that
-  records the definition before and after, and the migration between them.
-- **PY-31.** *Later.* A migration is a function from an instance as the old definition
-  saw it to the instance as the new one sees it. It is kept with the database,
-  between exactly those two definitions.
-- **PY-32.** *Later.* A database refuses a change to a definition that comes with no
-  migration, once migrations are in use.
-- **PY-33.** *Later.* An instance written under an older definition is read through
-  the chain of migrations to the current one. It can also be converted and
-  stored once.
-- **PY-34.** *Later.* A migration can be checked against the instances that exist
-  without changing any of them.
-- **PY-35.** *Later.* When a concept's definition changes, the new definition is
-  compared with the old. If every existing instance already satisfies the
-  new one, no migration is needed. If not, for example when a new property
-  is required and has no default, a migration is required.
-- **PY-36.** *Later.* A migration can be declared by one call on the class that says,
-  for each property the old instances lack, how its value is found from the
-  old instance. For example
-  `migrate(Person, full_name="old.first + ' ' + old.last")`.
-- **PY-101.** *Later.* A migration never changes a committed value. A
-  conversion that is stored is a new change, and one that is not stored is
-  worked out when the instance is read. The values at every earlier change
-  stay as they were.
-- **PY-102.** *Later.* Migration code runs inside a transaction it did not
-  open. It never starts, commits or rolls back a transaction. Every instance
-  converted in one run is written in that one transaction, so that they are
-  committed together or not at all.
+- **PY-30.** Prepare and assess a proposed change before opening the
+  transaction that will stage it. The provider pins the committed source
+  views for the assessment.
+- **PY-31.** A Python converter consists of exact UTF-8 source and a
+  top-level class name. The runner verifies their runtime identity, creates
+  the class with no arguments, and calls `migrator(old, new)`. The method
+  returns `None`. The old and new objects use separate schema-bound
+  generated classes with the same instance and concept identities.
+- **PY-32.** *Publication gate.* The caller explicitly supplies the
+  transaction when staging an eligible schema change. The provider stages
+  the schema and a Migration record linking the exact definitions together.
+- **PY-33.** *Live conversion gate.* A read of an older record follows the
+  ordered path to the target schema visible in that view. Completed live
+  conversions stage in the active transaction.
+- **PY-34.** Preflight reports proposed compatibility and conversion
+  findings without creating a writer or changing any instance. The report
+  carries a provider authorization token only when complete and eligible.
+- **PY-35.** *Publication gate.* A direct definition extension with a
+  compatible unambiguous default can preserve the existing materialization
+  epoch. The provider checks the extension against the exact source bindings.
+- **PY-36.** A decorated definition normalizes to a proposal with the
+  existing concept identity. The proposal defaults to the name `migration`
+  and validator policy `retain_existing`. The built-in runner supports
+  ordinary attribute access and a separate `migration_view(record)` API
+  for typed keys and values.
+- **PY-101.** *Live conversion gate.* A persisted conversion is a new
+  revision. Historical views retain their captured definitions and values.
+- **PY-102.** A converter or assessment report callback cannot begin,
+  commit, roll back or otherwise mutate a Gyldan transaction while the
+  callback is active. This applies to writes through another endpoint,
+  including writes through buffered generated fields and collections.
+  The converter can write to its detached target. Bulk conversion will
+  stage successful candidates together in the caller's transaction.
 
 ## Interface (proposed)
 
@@ -825,11 +830,18 @@ folder-entry class and the folder class; `allow_in_folders(concept)`;
 `add(folder, entry)`, `remove(folder, entry)`, `contains(folder, entry)`,
 `entries(folder)`, `folders_of(entry)`, `walk(folder)`.
 
-*Later.* Migrations, module `gyldan.migrations`: `install(handle)`,
-`schema_change(handle, concept, name=None)` as a context manager whose value
-has `migrate(function)`, `run_migrations(handle, concept)`,
-`check_migrations(handle, concept)`, and the errors `MigrationFailed` and
-`SchemaChanged`.
+Migration preflight is available in `gyldan.migrations`. Use
+`configure_runner(handle)` to enable the built-in runner for trusted
+stored Python. Pass a runner to configure a custom host or `None` to clear
+the runner. `prepare_schema_change(handle, proposal)` accepts a normalized
+Core Python proposal or a mapping with a decorated `definition` and optional
+`name`, `validator_policy`, and `migrator` mapping. The latter supplies
+`source` and `class_name`. `check_migrations(prepared, *, report=None)`
+returns the assessment summary and streams rows to the supplied callback.
+`migration_view(record)` exposes each generated converter object's raw
+record view. See the
+[migration contract](../../dev-docs/MIGRATION_CONTRACT.md#5-pythoncore-py-contracts-and-oldnew-record-semantics)
+for the guarded publication, live conversion and bulk APIs.
 
 ## Tests required
 
