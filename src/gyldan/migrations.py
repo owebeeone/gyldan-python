@@ -1,4 +1,4 @@
-"""Read-only migration authoring and the trusted stored Python runner."""
+"""Migration authoring, guarded staging and the trusted stored Python runner."""
 
 import builtins
 import importlib.machinery
@@ -38,6 +38,7 @@ from gyldan_core import (
     PreparedMigration,
     PropertyDescriptor,
     PythonMigrationScript,
+    StagingIOError,
     ValidatorRetention,
 )
 from gyldan_core import PropertyType as T
@@ -56,6 +57,7 @@ from .objects import (
     _MANY,
     _REMOVE,
     ObjectHandle,
+    Transaction,
     _ClassSpace,
     _encode_field,
     _encode_nonreference,
@@ -1068,11 +1070,12 @@ def _normalize(handle, proposal):
 
 def prepare_schema_change(handle: ObjectHandle, proposal) -> PreparedMigration:
     """Normalize a proposal at the committed publishing view without opening a writer."""
-    if handle._backend.in_transaction():
+    backend = handle._backend
+    if backend.in_transaction():
         raise NotAllowed("transaction_open")
     with migration_callback():
         normalized, source_view = _normalize(handle, proposal)
-        prepared = handle._backend.prepare_schema_change(normalized)
+        prepared = backend.prepare_schema_change(normalized)
     if source_view is not None:
         publisher = source_view.layers[0].handle_uuid
         if dict(prepared.versions).get(publisher) != source_view:
@@ -1083,7 +1086,12 @@ def prepare_schema_change(handle: ObjectHandle, proposal) -> PreparedMigration:
         if _PREPARED.get(identity, (None,))[0] is reference:
             del _PREPARED[identity]
 
-    _PREPARED[identity] = weakref.ref(prepared, discard), handle
+    # Recognize eligible reports without extending the lifetime of their pins.
+    _PREPARED[identity] = (
+        weakref.ref(prepared, discard),
+        backend,
+        weakref.WeakValueDictionary(),
+    )
     return prepared
 
 
@@ -1096,7 +1104,7 @@ def check_migrations(
     endpoint = _PREPARED.get(id(prepared))
     if endpoint is None or endpoint[0]() is not prepared:
         raise NotAllowed("migration_token_stale")
-    backend = endpoint[1]._backend
+    _, backend, assessments = endpoint
     if backend.in_transaction():
         raise NotAllowed("transaction_open")
 
@@ -1107,6 +1115,8 @@ def check_migrations(
             return bool(report(row))
 
     assessment = backend.check_migrations(prepared, deliver)
+    if assessment.eligible:
+        assessments[id(assessment)] = assessment
     return MigrationReport(
         assessment.complete,
         assessment.eligible,
@@ -1114,6 +1124,40 @@ def check_migrations(
         assessment.counts,
         assessment if assessment.eligible else None,
     )
+
+
+def stage_schema_change(
+    transaction: Transaction, prepared: PreparedMigration, token: MigrationAssessment
+) -> None:
+    """Stage an assessed change in the supplied attempt, leaving it open."""
+    reject_migration_reentry()
+    if not isinstance(transaction, Transaction) or not transaction.active:
+        raise NotAllowed("no_transaction")
+    owner = transaction.owner
+    endpoint = _PREPARED.get(id(prepared))
+    if endpoint is None:
+        raise NotAllowed("migration_token_stale")
+    prepared_ref, backend, assessments = endpoint
+    if (
+        prepared_ref() is not prepared
+        or backend is not owner._backend
+        or token is None
+        or assessments.get(id(token)) is not token
+    ):
+        raise NotAllowed("migration_token_stale")
+    if owner._writable() is not transaction:
+        raise NotAllowed("migration_capture_changed")
+    info = transaction._info
+    publisher = info.base.layers[0].handle_uuid
+    if dict(token.versions).get(publisher) != info.base:
+        raise NotAllowed("migration_token_stale")
+
+    transaction._flush()
+    try:
+        backend.stage_schema_change(info.attempt, prepared, token)
+    except StagingIOError as error:
+        transaction._staging_failed(error)
+        raise
 
 
 __all__ = [
@@ -1125,4 +1169,5 @@ __all__ = [
     "install",
     "migration_view",
     "prepare_schema_change",
+    "stage_schema_change",
 ]

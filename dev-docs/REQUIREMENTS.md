@@ -850,6 +850,9 @@ Core Python proposal or a mapping with a decorated `definition` and optional
 `name`, `validator_policy`, and `migrator` mapping. The latter supplies
 `source` and `class_name`. `check_migrations(prepared, *, report=None)`
 returns the assessment summary and streams rows to the supplied callback.
+Call `stage_schema_change(transaction, prepared, report.token)` with the
+active transaction on the publishing endpoint when the report is eligible.
+Staging leaves the same attempt open for the caller to commit or roll back.
 `migration_view(record)` exposes each generated converter object's raw
 record view. See the
 [migration contract](../../dev-docs/MIGRATION_CONTRACT.md#5-pythoncore-py-contracts-and-oldnew-record-semantics)
