@@ -1160,6 +1160,18 @@ def stage_schema_change(
         raise
 
 
+def run_migrations(handle: ObjectHandle, concept) -> int:
+    """Stage a concept's pending conversions together in the active transaction."""
+    transaction = handle._writable()
+    concept_id = handle._concept(concept)
+    transaction._flush()
+    try:
+        return handle._backend.run_migrations(concept_id)
+    except StagingIOError as error:
+        transaction._staging_failed(error)
+        raise
+
+
 __all__ = [
     "MigrationReport",
     "PythonMigrationRunner",
@@ -1169,5 +1181,6 @@ __all__ = [
     "install",
     "migration_view",
     "prepare_schema_change",
+    "run_migrations",
     "stage_schema_change",
 ]
