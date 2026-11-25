@@ -678,7 +678,12 @@ class _State:
                     return selected, self.working[selected.storage_name]
             prop = selected
         elif prop is None:
-            prop, _ = self._describe_attribute(obj, attribute, None)
+            try:
+                prop, _ = self._describe_attribute(obj, attribute, None)
+            except NotAllowed as error:
+                if error.reason != "storage_closed":
+                    raise
+                raise AttributeError(attribute) from None
         try:
             reading = self._reading(prop)
         except (NotAcceptable, NotThere) as error:

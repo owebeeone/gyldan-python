@@ -326,6 +326,24 @@ def test_closed_storage_refuses_cached_getters_and_objects_do_not_survive_cache_
     assert ref() is None
 
 
+@pytest.mark.parametrize("view", ["live", "committed", "fixed"])
+def test_unknown_attribute_remains_absent_after_storage_close(world, view):
+    store, _, handle, _, dune, _, _, _, _ = world
+    if view == "committed":
+        dune = current(dune)
+    elif view == "fixed":
+        dune = handle.at(handle.get_version()).get(instance_id(dune))
+    assert not hasattr(dune, "unavailable_field")
+
+    store.close()
+
+    assert not hasattr(dune, "unavailable_field")
+    with pytest.raises(AttributeError, match="unavailable_field"):
+        _ = dune.unavailable_field
+    with pytest.raises(NotAllowed, match="storage_closed"):
+        _ = dune.title
+
+
 def test_declaration_aliases_public_names_and_float_bits():
     store = MemoryStorage()
     h = ObjectHandle(store.get_handle("root"))
