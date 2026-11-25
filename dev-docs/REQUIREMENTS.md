@@ -842,21 +842,45 @@ folder-entry class and the folder class; `allow_in_folders(concept)`;
 `add(folder, entry)`, `remove(folder, entry)`, `contains(folder, entry)`,
 `entries(folder)`, `folders_of(entry)`, `walk(folder)`.
 
-Migration preflight is available in `gyldan.migrations`. Use
-`configure_runner(handle)` to enable the built-in runner for trusted
-stored Python. Pass a runner to configure a custom host or `None` to clear
-the runner. `prepare_schema_change(handle, proposal)` accepts a normalized
-Core Python proposal or a mapping with a decorated `definition` and optional
-`name`, `validator_policy`, and `migrator` mapping. The latter supplies
-`source` and `class_name`. `check_migrations(prepared, *, report=None)`
-returns the assessment summary and streams rows to the supplied callback.
-Call `stage_schema_change(transaction, prepared, report.token)` with the
-active transaction on the publishing endpoint when the report is eligible.
-Staging leaves the same attempt open for the caller to commit or roll back.
+The Phase 3 candidate provides migration preflight and staging in
+`gyldan.migrations`. On a fresh database, install the migration vocabulary
+in a caller transaction before preparing the first change. Installation is
+repeatable. Configure the built-in runner on the idle publishing endpoint
+when the database's stored Python is trusted. Pass a runner to configure a
+custom host or `None` to clear the runner.
+
+The `proposal` can be a normalized Core Python proposal or a mapping with
+a decorated `definition` and optional `name`, `validator_policy`, and
+`migrator`. The `migrator` mapping supplies `source` and `class_name`.
+
+```python
+from gyldan.migrations import (
+    check_migrations,
+    configure_runner,
+    install,
+    prepare_schema_change,
+    stage_schema_change,
+)
+
+configure_runner(handle)
+with handle.transaction():
+    install(handle)
+
+prepared = prepare_schema_change(handle, proposal)
+report = check_migrations(prepared)
+if report.eligible:
+    with handle.transaction() as transaction:
+        stage_schema_change(transaction, prepared, report.token)
+```
+
+`check_migrations(prepared, *, report=None)` returns the assessment summary
+and streams rows to the supplied callback. Staging leaves the same publishing
+transaction open. Normal context exit commits it, and `handle.rollback()`
+discards the staged change.
 `migration_view(record)` exposes each generated converter object's raw
-record view. See the
-[migration contract](../../dev-docs/MIGRATION_CONTRACT.md#5-pythoncore-py-contracts-and-oldnew-record-semantics)
-for the guarded publication, live conversion and bulk APIs.
+record view. The plan shows a field split, a default-only addition, and
+validator tightening. [Authoring examples](../../dev-docs/MIGRATION_IMPLEMENTATION_PLAN.md#authoring-examples),
+[migration contract](../../dev-docs/MIGRATION_CONTRACT.md#5-pythoncore-py-contracts-and-oldnew-record-semantics).
 
 ## Tests required
 
