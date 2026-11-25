@@ -120,6 +120,13 @@ A live read can also stage a conversion. When it starts a transaction, use
 transaction context to adopt it. Fixed historical views keep their captured
 data and definitions.
 
+Keep every converter record-local. Reading another record, even via a
+reference or through the same handle, is unsupported in alpha. This also
+applies to records on different overlays or COW handles. If a conversion
+depends on such data, resolve it in ordinary application code, store the chosen
+inputs on each record to be migrated, and commit them before preflight.
+Keep database writes and external side effects outside the converter.
+
 ## Diagnostics
 
 Diagnostic configuration forwards to the selected provider:
