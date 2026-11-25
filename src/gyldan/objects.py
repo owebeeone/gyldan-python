@@ -6,6 +6,7 @@ Provider internals and native imports stay outside this module.
 
 import weakref
 from collections.abc import Mapping
+from functools import lru_cache
 
 from gyldan_core import (
     ROOT_CONCEPT_ID,
@@ -13,7 +14,9 @@ from gyldan_core import (
     NotAllowed,
     NotThere,
     QueryKey,
+    SchemaChanged,
     StagingIOError,
+    TransactionOrigin,
 )
 from gyldan_core import (
     PropertyType as T,
@@ -21,6 +24,7 @@ from gyldan_core import (
 from gyldan_core import (
     PropertyValue as V,
 )
+from gyldan_core._property_validator import compile_property_validator, validator_value
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 
 from .collections import ListView, MapView
@@ -30,6 +34,12 @@ from .keys import KeyMap
 
 _REMOVE = object()
 _MANY = {"list", "map", "reference_list", "reference_map"}
+_OBJECT_INTERNAL = {"_state", "_current"}
+
+
+@lru_cache(maxsize=128)
+def _assignment_rule(document, property_type):
+    return compile_property_validator(document, property_type)
 
 
 class _Object:
@@ -38,6 +48,23 @@ class _Object:
     def __init__(self, state):
         self._state = state
         self._current = None
+
+    def __getattribute__(self, name):
+        if name not in _OBJECT_INTERNAL and not name.startswith("__"):
+            state = object.__getattribute__(self, "_state")
+            if isinstance(state, _State) and (
+                name in state.facts.properties or not hasattr(type(self), name)
+            ):
+                return state.read_attribute(self, name)
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        if name not in _OBJECT_INTERNAL and not name.startswith("__"):
+            state = object.__getattribute__(self, "_state")
+            if isinstance(state, _State):
+                state.set_attribute(self, name, value)
+                return
+        object.__setattr__(self, name, value)
 
 
 def instance_id(obj):
@@ -52,7 +79,11 @@ def current(obj):
     if isinstance(obj._state, _CurrentState):
         return obj
     if obj._current is None:
-        obj._current = type(obj)(_CurrentState(obj._state))
+        state = obj._state
+        wrapper = type(obj)(_CurrentState(state))
+        if state.migration_aware:
+            wrapper._state.refresh(wrapper)
+        obj._current = wrapper
     return obj._current
 
 
@@ -84,6 +115,7 @@ def _encode_nonreference(prop, value):
                 "number_overflow", "Use a bigint property for this integer"
             ) from error
         raise
+
 
 def _encode_field(prop, value, encode_scalar):
     if prop.shape not in _MANY:
@@ -119,9 +151,9 @@ class _ClassSpace:
         descriptor = graph[identity]
         props = property_facts(descriptor, graph)
         key = _hierarchy_key(identity, graph)
-        found = self._classes.get(identity)
-        if found is not None and found[0] == key:
-            return found[1]
+        found = self._classes.get((identity, key))
+        if found is not None:
+            return found
         bases = tuple(
             self._class_from_graph(parent, graph) for parent in descriptor.parents
         ) or (_Object,)
@@ -135,7 +167,7 @@ class _ClassSpace:
             *(class_facts(b).ancestry for b in bases if b is not _Object)
         )
         cls._gyld_facts = ClassFacts(weakref.ref(self), identity, props, ancestry, key)
-        self._classes[identity] = key, cls
+        self._classes[identity, key] = cls
         return cls
 
 
@@ -145,6 +177,7 @@ class ObjectHandle(_ClassSpace):
         super().__init__(handle.database_identity())
         self._fixed = handle.is_fixed()
         self._instances = {}
+        self._live_instances = {}
         self._migration_runner = None
         self._transaction = None
         self._stale = False
@@ -152,18 +185,76 @@ class ObjectHandle(_ClassSpace):
     def get_version(self):
         return self._backend.get_version()
 
-    def _wrap(self, metadata):
+    def _sync_transaction(self):
+        active = self._transaction
+        if self._stale or (active is not None and active.failure is not None):
+            return active
+        info = self._backend.transaction_info()
+        if active is not None and (info is None or active.attempt != info.attempt):
+            active._clear()
+            active.active = False
+            active = None
+        if info is not None:
+            if active is None:
+                active = Transaction(self)
+            active._bind(info)
+        self._transaction = active
+        return active
+
+    def in_transaction(self):
+        return self._sync_transaction() is not None
+
+    def commit(self):
+        """Commit the active attempt, including conversions staged by reads."""
+        reject_migration_reentry()
+        transaction = self._sync_transaction()
+        if transaction is None:
+            raise NotAllowed("no_transaction")
+        return transaction._finish(commit=True)
+
+    def rollback(self):
+        """Discard the active attempt, including conversions staged by reads."""
+        reject_migration_reentry()
+        transaction = self._sync_transaction()
+        if transaction is None:
+            raise NotAllowed("no_transaction")
+        transaction._finish(commit=False)
+
+    def _wrap(self, metadata, *, captured=False):
         if not metadata.class_available:
             raise NotAllowed("uncommitted_concept")
+        found = self._live_instances.get(metadata.instance_id)
+        if found is not None and (
+            metadata.migration_aware or found._state.migration_aware
+        ):
+            if not captured:
+                found._state.accept_schema(found, metadata)
+            return found
         cls = self._class_from_graph(metadata.concept_id, metadata.descriptors)
         key = metadata.instance_id, class_facts(cls).signature
         if key not in self._instances:
-            obj = cls(_State(self, metadata.instance_id, class_facts(cls)))
+            obj = cls(_State(self, class_facts(cls), metadata))
             self._instances[key] = obj
-        return self._instances[key]
+        obj = self._instances[key]
+        self._live_instances[metadata.instance_id] = obj
+        return obj
 
     def get(self, identity):
-        return self._wrap(self._backend.describe_instance(identity))
+        metadata = self._read_from_provider(self._backend.describe_instance, identity)
+        if metadata.migration_aware:
+            self._read_from_provider(self._backend.get_instance, identity)
+        return self._wrap(metadata)
+
+    def _read_from_provider(self, operation, *args, **kwargs):
+        try:
+            result = operation(*args, **kwargs)
+        except StagingIOError as error:
+            transaction = self._sync_transaction()
+            if transaction is not None:
+                transaction._staging_failed(error)
+            raise
+        self._sync_transaction()
+        return result
 
     def get_concept(self, name):
         return self.get(self._backend.get_concept(name).get_instance_id())
@@ -190,14 +281,18 @@ class ObjectHandle(_ClassSpace):
             raise NotAllowed("stale_after_io_failure")
         if self._fixed:
             raise NotAllowed("fixed")
-        if self._transaction is None or not self._transaction.active:
+        transaction = self._sync_transaction()
+        if transaction is None:
             raise NotAllowed("no_transaction")
         if self._backend.is_closed():
             raise NotAllowed("handle_closed")
-        if self._transaction.failure is not None:
-            raise self._transaction.failure
-        if self._transaction._rollback_only is not None:
-            raise self._transaction._rollback_only
+        if transaction.failure is not None:
+            raise transaction.failure
+        if transaction._rollback_only is not None:
+            raise transaction._rollback_only
+        if transaction._info.rollback_only:
+            raise NotAllowed("rollback_only")
+        return transaction
 
     def create(self, concept, **properties):
         self._writable()
@@ -328,8 +423,14 @@ class ObjectHandle(_ClassSpace):
 
 
 class _State:
-    def __init__(self, owner, identity, facts):
-        self.owner, self.identity, self.facts = owner, identity, facts
+    committed = False
+
+    def __init__(self, owner, facts, metadata):
+        self.owner, self.identity, self.facts = owner, metadata.instance_id, facts
+        self.migration_aware = metadata.migration_aware
+        self._effective_migration = metadata.migration_aware
+        self.bindings = self._bindings(metadata)
+        self.schema_view = metadata.class_schema_view
         self.cache = {}
         self.working = {}
         self.initial = {}
@@ -337,38 +438,103 @@ class _State:
         self.invalid = False
         self.collections = {}
 
+    @staticmethod
+    def _bindings(metadata):
+        return {
+            prop.name: prop
+            for prop in metadata.descriptors[metadata.concept_id].properties
+        }
+
+    def _describe(self):
+        backend = self.owner._backend
+        if self.committed:
+            backend = backend.snapshot(committed=True)
+        return backend.describe_instance(self.identity)
+
+    def _prospective_class(self, obj, metadata):
+        if not metadata.class_available:
+            raise NotAllowed("uncommitted_concept")
+        if metadata.concept_id != self.facts.concept_id:
+            raise SchemaChanged("schema_changed")
+        graph = metadata.descriptors
+        if _hierarchy_key(metadata.concept_id, graph) == self.facts.signature:
+            return type(obj)
+        canonical = (
+            self.committed or self.owner._live_instances.get(self.identity) is obj
+        )
+        if not canonical or not (self.migration_aware or metadata.migration_aware):
+            raise NotAllowed("definition_changed")
+        return self.owner._class_from_graph(metadata.concept_id, graph)
+
+    def accept_schema(self, obj, metadata):
+        cls = self._prospective_class(obj, metadata)
+        bindings = self._bindings(metadata)
+        if (
+            cls is not type(obj)
+            or bindings != self.bindings
+            or metadata.migration_aware != self._effective_migration
+            or (
+                metadata.migration_aware
+                and metadata.class_schema_view != self.schema_view
+            )
+        ):
+            old_fields = {
+                prop.storage_name: prop for prop in self.facts.properties.values()
+            }
+            facts = class_facts(cls)
+            new_fields = {prop.storage_name: prop for prop in facts.properties.values()}
+            discarded = []
+            unflushed = {name for name, _, _ in self.changes()}
+            for name in self.working:
+                prior = old_fields[name]
+                updated = new_fields.get(name)
+                if name not in unflushed:
+                    discarded.append(name)
+                    continue
+                if (
+                    updated is not None
+                    and self.bindings[name].identity == bindings[name].identity
+                    and (prior.shape, prior.property_type, prior.target_concept)
+                    == (updated.shape, updated.property_type, updated.target_concept)
+                ):
+                    continue
+                raise SchemaChanged("schema_changed")
+            object.__setattr__(obj, "__class__", cls)
+            self.facts, self.bindings = facts, bindings
+            self.cache.clear()
+            for name in discarded:
+                self.working.pop(name)
+                self.initial.pop(name)
+                self.staged.pop(name)
+        self.schema_view = metadata.class_schema_view
+        self._effective_migration = metadata.migration_aware
+        self.migration_aware |= metadata.migration_aware
+
+    def refresh(self, obj):
+        metadata = self._describe()
+        self.accept_schema(obj, metadata)
+        return metadata
+
     def _alive(self):
         if self.invalid:
             raise NotThere("rolled_back_instance")
         if self.owner._backend.is_closed():
             raise NotAllowed("storage_closed")
 
-    def _reading(self, name, prop, committed):
+    def _reading(self, prop):
         if self.invalid:
             raise NotThere("rolled_back_instance")
-        key = name, committed
-        result = self.owner._backend.reading(
+        return self.owner._read_from_provider(
+            self.owner._backend.reading,
             self.identity,
             prop.storage_name,
-            cached=self.cache.get(key),
+            cached=self.cache.get(prop.storage_name),
             entries=prop.shape in _MANY,
-            committed=committed,
+            committed=self.committed,
         )
-        actual = result.metadata.concept_id
-        if (
-            actual in result.metadata.descriptors
-            and _hierarchy_key(actual, result.metadata.descriptors)
-            != self.facts.signature
-        ):
-            raise NotAllowed(
-                "definition_changed",
-                "Look this instance up again after its definition changes",
-            )
-        self.cache[key] = result
-        return result
 
     def _reference(self, metadata, *, committed):
-        target = self.owner._wrap(metadata)
+        target = self.owner._wrap(metadata, captured=True)
         return current(target) if committed else target
 
     def _rebind_reference(self, value):
@@ -380,10 +546,71 @@ class _State:
         return value
 
     def _collection_entry(self, prop, value):
+        if self._effective_migration:
+            encoded = self.owner._encode_scalar(prop, value)
+            if encoded is _REMOVE:
+                raise NotAcceptable("absent_collection_entry")
+            self._validate_assignment(prop, (encoded,))
         if prop.property_type is T.CONCEPT_INSTANCE:
             self.owner._encode_scalar(prop, value)
             return self._rebind_reference(value)
         return value
+
+    def migration_validator(self, prop):
+        if not self._effective_migration:
+            return None
+        binding = self.bindings[prop.storage_name]
+        return dict(binding.metadata).get("validator")
+
+    def _validate_assignment(self, prop, values):
+        validator = self.migration_validator(prop)
+        if validator is None:
+            return
+        from gyldan_validator import Result
+
+        rule = _assignment_rule(validator.value, prop.property_type)
+        for value in values:
+            if (
+                value is not _REMOVE
+                and rule.evaluate(validator_value(value)) is not Result.PASS
+            ):
+                raise NotAcceptable("validator_failed")
+
+    def validate_list_replacement(self, prop, before, after):
+        original = self.owner._encode_field(prop, before)
+        replacement = self.owner._encode_field(prop, after)
+        self._validate_assignment(
+            prop,
+            (value for key, value in replacement.items() if value != original.get(key)),
+        )
+
+    def collection(self, obj, name, kind, *, writing):
+        if writing:
+            self.owner._writable()
+        if self.invalid:
+            raise NotThere("rolled_back_instance")
+        metadata = None
+        if self.owner._stale:
+            cls = type(obj)
+        else:
+            metadata = self._describe()
+            cls = self._prospective_class(obj, metadata)
+        prop = next(
+            (
+                field
+                for field in class_facts(cls).properties.values()
+                if field.storage_name == name
+            ),
+            None,
+        )
+        if prop is None or not prop.shape.endswith(kind):
+            raise SchemaChanged("schema_changed")
+        if writing and metadata is not None and metadata.migration_aware:
+            self.owner._backend.ensure_migrated(self.identity)
+        prop, values = self._read_attribute(obj, prop.attribute)
+        if prop.storage_name != name or not prop.shape.endswith(kind):
+            raise SchemaChanged("schema_changed")
+        return prop, values
 
     def _decode(self, reading, prop, committed):
         if prop.shape in _MANY:
@@ -411,35 +638,88 @@ class _State:
 
     def _mutable(self):
         tx = self.owner._transaction
-        return tx is not None and tx.active and tx.failure is None
+        return (
+            not self.committed
+            and tx is not None
+            and tx.active
+            and tx.failure is None
+            and not tx._info.rollback_only
+        )
 
-    def _value(self, name, *, committed=False):
-        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
-        if not committed and name in self.working:
-            self._alive()
-            value = self.working[name]
-        else:
-            reading = self._reading(name, prop, committed)
-            value = self._decode(reading, prop, committed)
-            if (
-                not committed
-                and not in_migration_callback()
-                and self._mutable()
-                and prop.shape in _MANY
-            ):
-                self._touch(name, prop, reading)
-                self.working[name] = value
-        return value
+    def _describe_attribute(self, obj, attribute, prior):
+        metadata = self._describe()
+        if prior is None and not (self.migration_aware or metadata.migration_aware):
+            raise AttributeError(attribute)
+        cls = self._prospective_class(obj, metadata)
+        selected = class_facts(cls).properties.get(attribute)
+        if selected is None:
+            if prior is not None:
+                if not self.committed and metadata.migration_aware:
+                    self.owner._read_from_provider(
+                        self.owner._backend.get_instance, self.identity
+                    )
+                self.accept_schema(obj, metadata)
+            raise AttributeError(attribute)
+        return selected, metadata
 
-    def read(self, name, *, committed=False):
-        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
-        value = self._value(name, committed=committed)
+    def _read_attribute(self, obj, attribute):
+        if self.invalid:
+            raise NotThere("rolled_back_instance")
+        prop = self.facts.properties.get(attribute)
+        if prop is not None and prop.storage_name in self.working:
+            self.owner._sync_transaction()
+            if self.owner._stale:
+                self._alive()
+                return prop, self.working[prop.storage_name]
+            selected, metadata = self._describe_attribute(obj, attribute, prop)
+            if selected.storage_name in self.working:
+                self.accept_schema(obj, metadata)
+                if selected.storage_name in self.working:
+                    return selected, self.working[selected.storage_name]
+            prop = selected
+        elif prop is None:
+            prop, _ = self._describe_attribute(obj, attribute, None)
+        try:
+            reading = self._reading(prop)
+        except (NotAcceptable, NotThere) as error:
+            if error.reason not in {"undefined_property", "unknown_property"}:
+                raise
+            selected, _ = self._describe_attribute(obj, attribute, prop)
+            if selected == prop:
+                raise
+            prop = selected
+            reading = self._reading(prop)
+
+        cls = self._prospective_class(obj, reading.metadata)
+        selected = class_facts(cls).properties.get(attribute)
+        if selected is not None and (
+            selected.storage_name != prop.storage_name or selected.shape != prop.shape
+        ):
+            reading = self._reading(selected)
+            updated = self._prospective_class(obj, reading.metadata)
+            if class_facts(updated).properties.get(attribute) != selected:
+                raise SchemaChanged("schema_changed")
+        self.accept_schema(obj, reading.metadata)
+        if selected is None:
+            raise AttributeError(attribute)
+        self.cache[selected.storage_name] = reading
+        value = self._decode(reading, selected, self.committed)
+        if not in_migration_callback() and self._mutable() and selected.shape in _MANY:
+            self._touch(selected.storage_name, selected, reading)
+            self.working[selected.storage_name] = value
+        return selected, value
+
+    def read_attribute(self, obj, attribute):
+        prop, value = self._read_attribute(obj, attribute)
+        name = prop.storage_name
         if prop.shape in _MANY:
-            if self._mutable() and not committed:
-                if name not in self.collections:
+            if self._mutable():
+                kind = "list" if prop.shape.endswith("list") else "map"
+                key = name, kind
+                if key not in self.collections:
                     view = ListView if prop.shape.endswith("list") else MapView
-                    self.collections[name] = view(self, prop)
-                return self.collections[name]
+                    self.collections[key] = view(obj, name)
+                return self.collections[key]
             if prop.shape.endswith("list"):
                 return tuple(value)
             return KeyMap(value, writable=False)
@@ -460,11 +740,20 @@ class _State:
             self.staged[name] = dict(baseline)
         self.owner._transaction.participants[id(self)] = self
 
-    def set(self, name, value):
+    def set_attribute(self, obj, attribute, value):
+        reject_migration_reentry()
+        if self.committed:
+            raise NotAllowed("current_read_only")
         self.owner._writable()
         self._alive()
-        prop = next(p for p in self.facts.properties.values() if p.storage_name == name)
-        self.owner._encode_field(prop, value)
+        prop, metadata = self._describe_attribute(
+            obj, attribute, self.facts.properties.get(attribute)
+        )
+        if metadata.migration_aware:
+            self.owner._backend.ensure_migrated(self.identity)
+        self.accept_schema(obj, metadata)
+        name = prop.storage_name
+        self._validate_assignment(prop, self.owner._encode_field(prop, value).values())
         is_reference = prop.property_type is T.CONCEPT_INSTANCE
         if prop.shape.endswith("list"):
             value = (
@@ -481,7 +770,7 @@ class _State:
         elif is_reference:
             value = self._rebind_reference(value)
         if name not in self.initial:
-            self._touch(name, prop, self._reading(name, prop, False))
+            self._touch(name, prop, self._reading(prop))
         self.working[name] = value
 
     def changes(self):
@@ -497,8 +786,11 @@ class _State:
                 if (
                     len(values) == len(original)
                     and values.keys() != original.keys()
-                    and all(key.kind == "integer" and key.value >= 0 for key in original)
-                    and list(values.values()) == [original[key] for key in sorted(original)]
+                    and all(
+                        key.kind == "integer" and key.value >= 0 for key in original
+                    )
+                    and list(values.values())
+                    == [original[key] for key in sorted(original)]
                 ):
                     # Compact list views preserve the stored positions when their
                     # typed values are unchanged, including after a flushed edit.
@@ -530,17 +822,26 @@ class _State:
         self.cache.clear()
 
 
-class _CurrentState:
+class _CurrentState(_State):
+    committed = True
+
     def __init__(self, state):
         self.state = state
         self.owner = state.owner
         self.identity = state.identity
+        self.facts = state.facts
+        self.bindings = state.bindings
+        self.migration_aware = state.migration_aware
+        self._effective_migration = state._effective_migration
+        self.schema_view = state.schema_view
+        self.cache = {}
+        self.working = {}
+        self.initial = {}
+        self.staged = {}
 
-    def read(self, name):
-        return self.state.read(name, committed=True)
-
-    def set(self, name, value):
-        raise NotAllowed("current_read_only")
+    @property
+    def invalid(self):
+        return self.state.invalid
 
 
 class Transaction:
@@ -552,31 +853,59 @@ class Transaction:
         self.created = []
         self.failure = None
         self._rollback_only = None
+        self._info = None
+        self._adopted = None
+
+    @property
+    def attempt(self):
+        return None if self._info is None else self._info.attempt
+
+    @property
+    def origin(self):
+        return None if self._info is None else self._info.origin
+
+    def _bind(self, info):
+        self._info = info
+        self.active = True
 
     def __enter__(self):
         reject_migration_reentry()
-        if self.owner._transaction is not None or self.active:
-            raise NotAllowed("transaction_open")
         if self.owner._fixed or self.owner._stale:
             raise NotAllowed("fixed" if self.owner._fixed else "stale_after_io_failure")
+        active = self.owner._sync_transaction()
+        if active is not None and (
+            active.failure is not None
+            or active._info.rollback_only
+            or active.origin is not TransactionOrigin.MIGRATION_READ
+        ):
+            raise NotAllowed("transaction_open")
         self.change_number = None
         self.failure = None
         self._rollback_only = None
-        self.participants.clear()
-        self.created.clear()
+        self._adopted = None
+        transaction = active if active is not None else self
+        if active is None:
+            self.participants.clear()
+            self.created.clear()
         try:
             self.owner._backend.start_transaction()
         except StagingIOError as error:
             # __enter__ has not returned, so Python will never call __exit__.
             # A streamed BEGIN failure must not strand its end notification.
-            self._staging_failed(error)
-            self._end_failed()
-        self.owner._transaction = self
-        self.active = True
-        return self
+            transaction._staging_failed(error)
+            transaction._end_failed()
+        info = self.owner._backend.transaction_info()
+        if info is None or (active is not None and info.attempt != active.attempt):
+            raise NotAllowed("migration_capture_changed")
+        transaction._bind(info)
+        self.owner._transaction = transaction
+        if transaction is not self:
+            self._adopted = transaction
+        return transaction
 
     def _flush(self):
-        self.owner._writable()
+        if self.owner._writable() is not self:
+            raise NotAllowed("migration_capture_changed")
         try:
             self._apply_changes()
         except StagingIOError as error:
@@ -616,19 +945,38 @@ class Transaction:
 
     def __exit__(self, exc_type, exc, traceback):
         reject_migration_reentry()
+        transaction = self._adopted if self._adopted is not None else self
+        if transaction.active:
+            transaction._finish(commit=exc is None, body=exc)
+        return False
+
+    def _finish(self, *, commit, body=None):
+        if self.owner._sync_transaction() is not self:
+            if body is not None:
+                return None
+            raise NotAllowed("migration_capture_changed")
         try:
-            if isinstance(exc, StagingIOError):
-                self._staging_failed(exc)
+            if isinstance(body, StagingIOError):
+                self._staging_failed(body)
             if self.failure is not None:
                 self._end_failed()
-            if exc is not None:
-                self._discard(exc)
-                return False
+            if body is not None:
+                self._discard(body)
+                return None
+            if not commit:
+                try:
+                    self.owner._backend.rollback()
+                finally:
+                    self._clear()
+                    for obj in self.created:
+                        obj._state.invalid = True
+                return None
             if self._rollback_only is not None:
                 self._discard(self._rollback_only)
                 raise self._rollback_only
             try:
-                self._flush()
+                if not self._info.rollback_only:
+                    self._flush()
                 self.change_number = self.owner._backend.commit()
             except StagingIOError as error:
                 self._staging_failed(error)
@@ -641,10 +989,11 @@ class Transaction:
                 raise
             else:
                 self._clear()
+                return self.change_number
         finally:
             self.active = False
-            self.owner._transaction = None
-        return False
+            if self.owner._transaction is self:
+                self.owner._transaction = None
 
     def _staging_failed(self, error):
         if self.failure is None:

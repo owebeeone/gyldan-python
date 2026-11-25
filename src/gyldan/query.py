@@ -371,15 +371,24 @@ class Query:
 
     def __iter__(self):
         handle = self.__facts.handle()
-        transaction = handle._transaction
-        if transaction is not None and transaction.active:
+        transaction = handle._sync_transaction()
+        if transaction is not None and (transaction.participants or transaction.failure):
             transaction._flush()
-        found = (
-            handle._backend.instances_of(self.__facts.concept_id)
-            if self.__tree is None
-            else handle._backend.find(self.__facts.concept_id, self.__tree)
-        )
-        return (handle._wrap(found.metadata(instance)) for instance in found)
+        if self.__tree is None:
+            found = handle._read_from_provider(
+                handle._backend.instances_of, self.__facts.concept_id
+            )
+        else:
+            found = handle._read_from_provider(
+                handle._backend.find, self.__facts.concept_id, self.__tree
+            )
+        cursor = iter(found)
+
+        def wrap_results():
+            while (instance := handle._read_from_provider(next, cursor, None)) is not None:
+                yield handle._wrap(found.metadata(instance), captured=True)
+
+        return wrap_results()
 
     def first(self):
         """One matching object, or None."""

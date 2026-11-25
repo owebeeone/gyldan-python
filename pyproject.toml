@@ -10,7 +10,7 @@ license-files = ["LICENSE", "COPYRIGHT"]
 description = "Gyldan generated Python objects over the public model contract"
 requires-python = ">=3.12"
 readme = "README.md"
-dependencies = ["gyldan-core-py>=0.1.0,<0.2", "yidl==0.1.4", "astichi==1.1.5"]
+dependencies = ["gyldan-core-py[validation]>=0.1.0,<0.2", "yidl==0.1.4", "astichi==1.1.5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8", "gyldan-test-py>=0.1.0,<0.2"]

@@ -423,7 +423,12 @@ gyldan-python is gyldan for Python programs. It has two parts:
   defines.
 - **PY-79.** Within one object handle an instance has one object: looking it
   up again, finding it by a query and reaching it through a reference all
-  give the same object, until its concept's definition changes.
+  give the same object, until its concept's definition changes. For an
+  affected record, successful migration refreshes the existing live object
+  with its effective generated class, field bindings and cached values.
+  Retained collection views follow the current binding while its collection
+  shape is compatible. Committed-only and fixed values follow their own
+  captured schemas.
 - **PY-80.** A class given by an object handle belongs to that handle alone
   and knows it. A handle fixed at a change and a child handle give classes of
   their own, so an object of one is not an instance of the other's class.
@@ -619,9 +624,12 @@ gyldan-python is gyldan for Python programs. It has two parts:
 - **PY-32.** *Publication gate.* The caller explicitly supplies the
   transaction when staging an eligible schema change. The provider stages
   the schema and a Migration record linking the exact definitions together.
-- **PY-33.** *Live conversion gate.* A read of an older record follows the
-  ordered path to the target schema visible in that view. Completed live
-  conversions stage in the active transaction.
+- **PY-33.** A read of an older record follows the ordered path to the target
+  schema visible in that view. A live read can enlist an implicit provider
+  transaction and stage its completed conversions in that attempt.
+  `ObjectHandle.in_transaction()`, `commit()` and `rollback()` use the
+  provider's transaction identity. Entering `handle.transaction()` adopts
+  an active implicit attempt on that endpoint.
 - **PY-34.** Preflight reports proposed compatibility and conversion
   findings without creating a writer or changing any instance. The report
   carries a provider authorization token only when complete and eligible.

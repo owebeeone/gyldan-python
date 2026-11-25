@@ -161,9 +161,7 @@ def _is_folder(obj):
 
 
 def _require_transaction(obj):
-    transaction = _handle_of(obj)._transaction
-    if transaction is None or not transaction.active:
-        raise RuntimeError("a writable transaction is required")
+    _handle_of(obj)._writable()
 
 
 def _require_folder(obj):

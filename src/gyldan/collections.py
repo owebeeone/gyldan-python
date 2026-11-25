@@ -4,13 +4,16 @@ from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
 
 
 class ListView(MutableSequence):
-    def __init__(self, state, prop):
-        self._state, self._prop = state, prop
+    def __init__(self, obj, name):
+        self._object, self._name = obj, name
+
+    def _bound(self, *, writing=False):
+        return self._object._state.collection(
+            self._object, self._name, "list", writing=writing
+        )
 
     def _values(self, *, writing=False):
-        if writing:
-            self._state.owner._writable()
-        return self._state._value(self._prop.storage_name)
+        return self._bound(writing=writing)[1]
 
     def __len__(self):
         return len(self._values())
@@ -19,22 +22,48 @@ class ListView(MutableSequence):
         return self._values()[index]
 
     def __setitem__(self, index, value):
-        values = self._values(writing=True)
+        prop, values = self._bound(writing=True)
+        entry = self._object._state._collection_entry
         if isinstance(index, slice):
-            value = [self._state._collection_entry(self._prop, item) for item in value]
+            replacement = self._candidate(prop, values)
+            replacement[index] = [entry(prop, item) for item in value]
+            self._replace(prop, values, replacement)
         else:
-            value = self._state._collection_entry(self._prop, value)
-        values[index] = value
+            values[index] = entry(prop, value)
 
     def __delitem__(self, index):
-        del self._values(writing=True)[index]
+        prop, values = self._bound(writing=True)
+        replacement = self._candidate(prop, values)
+        del replacement[index]
+        self._replace(prop, values, replacement)
 
     def insert(self, index, value):
-        values = self._values(writing=True)
-        values.insert(index, self._state._collection_entry(self._prop, value))
+        prop, values = self._bound(writing=True)
+        replacement = self._candidate(prop, values)
+        replacement.insert(index, self._object._state._collection_entry(prop, value))
+        self._replace(prop, values, replacement)
+
+    def _candidate(self, prop, values):
+        if self._object._state.migration_validator(prop) is None:
+            return values
+        return list(values)
+
+    def _replace(self, prop, values, replacement):
+        if replacement is not values:
+            self._object._state.validate_list_replacement(prop, values, replacement)
+            values[:] = replacement
 
     def sort(self, *, key=None, reverse=False):
-        self._values(writing=True).sort(key=key, reverse=reverse)
+        prop, values = self._bound(writing=True)
+        replacement = self._candidate(prop, values)
+        replacement.sort(key=key, reverse=reverse)
+        self._replace(prop, values, replacement)
+
+    def reverse(self):
+        prop, values = self._bound(writing=True)
+        replacement = self._candidate(prop, values)
+        replacement.reverse()
+        self._replace(prop, values, replacement)
 
     def copy(self):
         return list(self._values())
@@ -51,8 +80,10 @@ class ListView(MutableSequence):
     __rmul__ = __mul__
 
     def __imul__(self, count):
-        values = self._values(writing=True)
-        values *= count
+        prop, values = self._bound(writing=True)
+        replacement = self._candidate(prop, values)
+        replacement *= count
+        self._replace(prop, values, replacement)
         return self
 
     def __eq__(self, other):
@@ -63,13 +94,16 @@ class ListView(MutableSequence):
 
 
 class MapView(MutableMapping):
-    def __init__(self, state, prop):
-        self._state, self._prop = state, prop
+    def __init__(self, obj, name):
+        self._object, self._name = obj, name
+
+    def _bound(self, *, writing=False):
+        return self._object._state.collection(
+            self._object, self._name, "map", writing=writing
+        )
 
     def _values(self, *, writing=False):
-        if writing:
-            self._state.owner._writable()
-        return self._state._value(self._prop.storage_name)
+        return self._bound(writing=writing)[1]
 
     def __len__(self):
         return len(self._values())
@@ -81,8 +115,8 @@ class MapView(MutableMapping):
         return self._values()[key]
 
     def __setitem__(self, key, value):
-        values = self._values(writing=True)
-        values[key] = self._state._collection_entry(self._prop, value)
+        prop, values = self._bound(writing=True)
+        values[key] = self._object._state._collection_entry(prop, value)
 
     def __delitem__(self, key):
         del self._values(writing=True)[key]

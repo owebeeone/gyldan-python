@@ -937,6 +937,12 @@ def configure_runner(
     handle._migration_runner = runner
 
 
+def install(handle: ObjectHandle) -> None:
+    """Install migration vocabulary in the active transaction."""
+    handle._writable()._flush()
+    handle._backend.install_migrations()
+
+
 def _descriptor(field, previous, references):
     kind = T(field.property_type)
     target = references.get(field.target_concept)
@@ -1116,6 +1122,7 @@ __all__ = [
     "RuntimeResolver",
     "check_migrations",
     "configure_runner",
+    "install",
     "migration_view",
     "prepare_schema_change",
 ]
