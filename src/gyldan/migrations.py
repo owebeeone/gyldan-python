@@ -11,10 +11,11 @@ import sysconfig
 import unicodedata
 import weakref
 from collections.abc import Callable, Mapping, MutableMapping, MutableSequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from threading import get_ident
+from threading import get_ident, local
 from types import ModuleType
 from typing import Protocol
 from uuid import uuid4
@@ -69,6 +70,25 @@ _INTRINSIC_MODULES = frozenset(
     {"__future__", "gyldan", "gyldan.migrations", "gyldan_core"}
 )
 _PREPARED = {}
+_SOURCE_IMPORTS = local()
+
+
+@contextmanager
+def _source_import_scope(importer):
+    previous = getattr(_SOURCE_IMPORTS, "importer", None)
+    initializers = getattr(_SOURCE_IMPORTS, "initializers", ())
+    _SOURCE_IMPORTS.importer = importer
+    _SOURCE_IMPORTS.initializers = ()
+    try:
+        yield
+    finally:
+        _SOURCE_IMPORTS.importer = previous
+        _SOURCE_IMPORTS.initializers = initializers
+
+
+def _source_import(name, globals=None, locals=None, fromlist=(), level=0):
+    importer = getattr(_SOURCE_IMPORTS, "importer", None) or builtins.__import__
+    return importer(name, globals, locals, fromlist, level)
 
 
 @dataclass(frozen=True)
@@ -147,11 +167,9 @@ class _LocalResolver:
                     spec.loader,
                 ):
                     raise NotAllowed("migration_dependency_changed")
-            return canonical_digest(
-                [name, spec.origin, self._file_digest(sys.executable)]
-            ).hex()
+            return self._artifact_digest(spec)
 
-        _, digest = _module_source(spec)
+        digest = self._artifact_digest(spec)
         if loaded is not _UNLOADED:
             actual = getattr(loaded, "__spec__", None)
             loader = None if actual is None else actual.loader
@@ -159,6 +177,21 @@ class _LocalResolver:
                 loaded, digest, self._modules
             ):
                 raise NotAllowed("migration_dependency_changed")
+            for required, expected in loader.initialization_imports.items():
+                dependency = _module_spec(required)
+                if dependency is None or self._artifact_digest(dependency) != expected:
+                    raise NotAllowed("migration_dependency_changed")
+        return digest
+
+    def _artifact_digest(self, spec):
+        if spec.loader in {
+            importlib.machinery.BuiltinImporter,
+            importlib.machinery.FrozenImporter,
+        }:
+            return canonical_digest(
+                [spec.name, spec.origin, self._file_digest(sys.executable)]
+            ).hex()
+        _, digest = _module_source(spec)
         return digest
 
     def import_module(self, name, expected, *, exact):
@@ -267,33 +300,38 @@ def _module_source(spec):
 
 
 class _VerifiedSourceLoader(importlib.machinery.SourceFileLoader):
-    def __init__(self, spec, source, digest, expected):
+    def __init__(self, spec, source, digest):
         super().__init__(spec.name, spec.origin)
         self._source = source
         self._digest = digest
-        self._expected = expected
-        self._initialized_with = frozenset()
+        self.initialization_imports = {}
+        self._initializing_thread = None
         self._module = None
 
     def exec_module(self, module):
-        package = self.is_package(self.name)
-        if package:
-            self._check_descendants()
-        super().exec_module(module)
-        if package:
-            # Cached descendants can bypass the finder while the initializer
-            # runs. Preserve their requirements when this package is reused.
-            self._initialized_with = self._check_descendants()
+        self.initialization_imports.clear()
+        self._module = None
+        if getattr(_SOURCE_IMPORTS, "importer", None) is None:
+            super().exec_module(module)
+            return
+        vars(module)["__builtins__"] = {**vars(builtins), "__import__": _source_import}
         self._module = weakref.ref(module)
+        self._initializing_thread = get_ident()
+        initializers = _SOURCE_IMPORTS.initializers
+        _SOURCE_IMPORTS.initializers = (*initializers, self)
+        try:
+            super().exec_module(module)
+        except BaseException:
+            self._module = None
+            raise
+        finally:
+            self._initializing_thread = None
+            _SOURCE_IMPORTS.initializers = initializers
 
-    def _check_descendants(self):
-        prefix = self.name + "."
-        names = frozenset(
-            name for name in sys.modules.copy() if name.startswith(prefix)
+    def record_import(self, claims):
+        self.initialization_imports.update(
+            (name, digest) for name, digest in claims.items() if name != self.name
         )
-        if names - self._expected.keys():
-            raise NotAllowed("migration_dependency_changed")
-        return names
 
     def get_code(self, fullname):
         # Bypass bytecode caches and filesystem lookups during execution.
@@ -307,7 +345,8 @@ class _VerifiedSourceLoader(importlib.machinery.SourceFileLoader):
             and module.__spec__.origin == self.path
             and module.__spec__.name == self.name
             and digest == self._digest
-            and self._initialized_with <= declared
+            and self.initialization_imports.keys() <= declared
+            and self._initializing_thread in {None, get_ident()}
         )
 
 
@@ -337,7 +376,7 @@ class _VerifiedModuleFinder:
         source, digest = _module_source(spec)
         if digest != self._expected[fullname]:
             raise NotAllowed("migration_dependency_changed")
-        loader = _VerifiedSourceLoader(spec, source, digest, self._expected)
+        loader = _VerifiedSourceLoader(spec, source, digest)
         return importlib.util.spec_from_file_location(
             fullname,
             spec.origin,
@@ -361,6 +400,21 @@ def _verify_imported(module, name, expected, verified, *, exact):
             prefix not in verified or module is not verified[prefix]
         ):
             raise NotAllowed("migration_dependency_changed")
+
+
+def _record_initialization_import(name, expected, initializers):
+    claims = {}
+    for qualified, digest in expected.items():
+        if qualified == name or name.startswith(qualified + "."):
+            claims[qualified] = digest
+            loader = getattr(
+                getattr(sys.modules.get(qualified), "__spec__", None), "loader", None
+            )
+            if isinstance(loader, _VerifiedSourceLoader):
+                # A cached export can already depend on the helper's imports.
+                claims.update(loader.initialization_imports)
+    for initializer in initializers:
+        initializer.record_import(claims)
 
 
 def _from_members(namespace, fromlist):
@@ -446,8 +500,7 @@ class PythonMigrationRunner:
             }
         ).decode("utf-8")
 
-    def _load(self, invocation, manifest):
-        info = invocation.script
+    def _verified_importer(self, manifest):
         expected = dict(manifest["modules"])
 
         def load(name, *, exact):
@@ -476,15 +529,34 @@ class PythonMigrationRunner:
             return result
 
         def verified_import(name, globals=None, locals=None, fromlist=(), level=0):
+            spec = None if globals is None else globals.get("__spec__")
+            owner = getattr(spec, "loader", None)
             if level:
-                raise NotAllowed("migration_dependency_changed")
-            module = load(name, exact=bool(fromlist))
+                if not isinstance(owner, _VerifiedSourceLoader):
+                    raise NotAllowed("migration_dependency_changed")
+                package = globals.get("__package__")
+                if package is None:
+                    package = spec.parent
+                name = importlib.util.resolve_name("." * level + name, package)
+
+            def observe(qualified, *, exact):
+                module = load(qualified, exact=exact)
+                initializers = getattr(_SOURCE_IMPORTS, "initializers", ())
+                if initializers:
+                    _record_initialization_import(qualified, expected, initializers)
+                return module
+
+            module = observe(name, exact=bool(fromlist))
             if fromlist:
                 _verify_from_members(
-                    module, name, fromlist, lambda child: load(child, exact=True)
+                    module, name, fromlist, lambda child: observe(child, exact=True)
                 )
             return module
 
+        return verified_import
+
+    def _load(self, invocation, verified_import):
+        info = invocation.script
         namespace = {
             "__name__": "gyldan.stored_migration",
             "__builtins__": {**vars(builtins), "__import__": verified_import},
@@ -542,13 +614,18 @@ class PythonMigrationRunner:
                         else "migration_runtime_mismatch"
                     )
                     raise NotAllowed(reason)
-                method = self._load(invocation, manifest)
-                phase = "copy"
-                old = records.wrap(old_record)
-                new = records.wrap(new_record, target=True, writable=True)
-                phase = "execute"
-                if method(old, new) is not None:
-                    raise NotAcceptable("invalid_migration_result")
+                importer = self._verified_importer(manifest)
+                scoped = (
+                    importer if isinstance(self._resolver, _LocalResolver) else None
+                )
+                with _source_import_scope(scoped):
+                    method = self._load(invocation, importer)
+                    phase = "copy"
+                    old = records.wrap(old_record)
+                    new = records.wrap(new_record, target=True, writable=True)
+                    phase = "execute"
+                    if method(old, new) is not None:
+                        raise NotAcceptable("invalid_migration_result")
             except Exception as error:
                 if isinstance(error, NotAllowed) and error.reason in {
                     "migration_runtime_mismatch",

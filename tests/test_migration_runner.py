@@ -776,3 +776,124 @@ def test_host_resolver_dotted_import_rejects_stale_parent_alias(package_dependen
         runner.invoke(invocation, old, new)
     assert new.get("minutes").value == 7
     assert len(new.writes) == 1
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_verified_package_refuses_undeclared_external_helper(
+    package_dependency, dependency, cached
+):
+    import sys
+    from importlib import import_module
+
+    name, initializer, _ = package_dependency
+    helper, helper_path = dependency
+    initializer.write_text(f"from {helper} import VALUE\n", encoding="utf-8")
+    if cached:
+        assert import_module(helper).VALUE == 7
+    source = import_source(f"from {name} import VALUE", "VALUE")
+    runner = PythonMigrationRunner(modules=(name,))
+    invocation, old, new = setup_pair(runner, source)
+
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert (helper in sys.modules) is cached
+    assert not new.writes
+
+    sys.modules.pop(helper, None)
+    helper_path.write_bytes(b"VALUE = 88\n")
+    assert runner.runtime_manifest() == invocation.script.runtime_manifest
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert helper not in sys.modules
+    assert not new.writes
+
+
+def test_verified_package_retains_declared_external_helper_digest(
+    package_dependency, dependency
+):
+    import sys
+
+    name, initializer, _ = package_dependency
+    helper, helper_path = dependency
+    initializer.write_text(f"from {helper} import VALUE\n", encoding="utf-8")
+    source = import_source(f"from {name} import VALUE", "VALUE")
+    runner = PythonMigrationRunner(modules=(name, helper))
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+    assert runner.runtime_manifest() == invocation.script.runtime_manifest
+
+    incomplete = PythonMigrationRunner(modules=(name,))
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        incomplete.runtime_manifest()
+    sys.modules.pop(helper)
+    helper_path.write_bytes(b"VALUE = 88\n")
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.runtime_manifest()
+
+
+def test_verified_module_functions_use_current_scope_and_leave_host_imports_alone(
+    package_dependency, dependency
+):
+    import sys
+
+    name, initializer, _ = package_dependency
+    helper, helper_path = dependency
+    initializer.write_text(
+        f"def conversion():\n    from {helper} import VALUE\n    return VALUE\n",
+        encoding="utf-8",
+    )
+    limited = PythonMigrationRunner(modules=(name,))
+    source = import_source(f"from {name} import conversion", "conversion()")
+    invocation, old, new = setup_pair(limited, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        limited.invoke(invocation, old, new)
+    assert helper not in sys.modules
+    assert not new.writes
+
+    package = sys.modules[name]
+    complete = PythonMigrationRunner(modules=(name, helper))
+    invocation, old, new = setup_pair(complete, source)
+    complete.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+    assert sys.modules[name] is package
+
+    sys.modules.pop(helper)
+    helper_path.write_bytes(b"VALUE = 88\n")
+    assert package.conversion() == 88
+    invocation, old, new = setup_pair(limited, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        limited.invoke(invocation, old, new)
+    assert not new.writes
+
+
+@pytest.mark.parametrize("lazy_helper", [False, True])
+def test_verified_package_retains_transitive_relative_initializer_dependencies(
+    package_dependency, dependency, lazy_helper
+):
+    import sys
+
+    name, initializer, child_path = package_dependency
+    child = f"{name}.child"
+    helper, helper_path = dependency
+    if lazy_helper:
+        child_path.write_text(
+            f"def conversion():\n    from {helper} import VALUE\n    return VALUE\n",
+            encoding="utf-8",
+        )
+        initializer.write_bytes(b"from . import child\nVALUE = child.conversion()\n")
+    else:
+        child_path.write_text(f"from {helper} import VALUE\n", encoding="utf-8")
+        initializer.write_bytes(b"from .child import VALUE\n")
+
+    source = import_source(f"from {name} import VALUE", "VALUE")
+    runner = PythonMigrationRunner(modules=(name, child, helper))
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+    sys.modules.pop(child)
+    sys.modules.pop(helper)
+    helper_path.write_bytes(b"VALUE = 88\n")
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.runtime_manifest()
