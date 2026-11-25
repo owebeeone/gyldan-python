@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from threading import get_ident
+from types import ModuleType
 from typing import Protocol
 from uuid import uuid4
 
@@ -99,8 +100,9 @@ def _require_digest(digest):
 class _LocalResolver:
     """Fingerprint locally installed code without changing the environment."""
 
-    def __init__(self):
+    def __init__(self, modules):
         self._artifacts = {}
+        self._modules = frozenset(modules)
 
     def _file_digest(self, path):
         try:
@@ -154,14 +156,15 @@ class _LocalResolver:
             actual = getattr(loaded, "__spec__", None)
             loader = None if actual is None else actual.loader
             if not isinstance(loader, _VerifiedSourceLoader) or not loader.attests(
-                loaded, digest
+                loaded, digest, self._modules
             ):
                 raise NotAllowed("migration_dependency_changed")
         return digest
 
-    def import_module(self, name, scope, local_scope, fromlist, expected):
+    def import_module(self, name, expected, *, exact):
+        importer = importlib.import_module if exact else builtins.__import__
         if not expected:
-            return builtins.__import__(name, scope, local_scope, fromlist, 0)
+            return importer(name)
         parents = name.split(".")[:-1]
         for index in range(1, len(parents) + 1):
             parent = ".".join(parents[:index])
@@ -171,11 +174,11 @@ class _LocalResolver:
         finder = _VerifiedModuleFinder(expected)
         sys.meta_path.insert(0, finder)
         try:
-            result = builtins.__import__(name, scope, local_scope, fromlist, 0)
+            result = importer(name)
         finally:
             sys.meta_path.remove(finder)
         verified = self._verify_loaded(expected)
-        self._verify_imported(result, name, fromlist, expected, verified)
+        _verify_imported(result, name, expected, verified, exact=exact)
         return result
 
     def _verify_loaded(self, expected):
@@ -188,30 +191,6 @@ class _LocalResolver:
                 raise NotAllowed("migration_dependency_changed")
             verified[name] = module
         return verified
-
-    @staticmethod
-    def _verify_imported(module, name, fromlist, expected, verified):
-        if fromlist:
-            if name in expected and module is not verified.get(name):
-                raise NotAllowed("migration_dependency_changed")
-            for member in fromlist:
-                child = f"{name}.{member}"
-                if (
-                    child in verified
-                    and vars(module).get(member) is not verified[child]
-                ):
-                    raise NotAllowed("migration_dependency_changed")
-            return
-
-        prefix = ""
-        for part in name.split("."):
-            if prefix:
-                module = vars(module).get(part) if module is not None else None
-            prefix = f"{prefix}.{part}" if prefix else part
-            if prefix in expected and (
-                prefix not in verified or module is not verified[prefix]
-            ):
-                raise NotAllowed("migration_dependency_changed")
 
     def environment_digest(self):
         package_roots = (
@@ -288,21 +267,39 @@ def _module_source(spec):
 
 
 class _VerifiedSourceLoader(importlib.machinery.SourceFileLoader):
-    def __init__(self, spec, source, digest):
+    def __init__(self, spec, source, digest, expected):
         super().__init__(spec.name, spec.origin)
         self._source = source
         self._digest = digest
+        self._expected = expected
+        self._initialized_with = frozenset()
         self._module = None
 
     def exec_module(self, module):
+        package = self.is_package(self.name)
+        if package:
+            self._check_descendants()
         super().exec_module(module)
+        if package:
+            # Cached descendants can bypass the finder while the initializer
+            # runs. Preserve their requirements when this package is reused.
+            self._initialized_with = self._check_descendants()
         self._module = weakref.ref(module)
+
+    def _check_descendants(self):
+        prefix = self.name + "."
+        names = frozenset(
+            name for name in sys.modules.copy() if name.startswith(prefix)
+        )
+        if names - self._expected.keys():
+            raise NotAllowed("migration_dependency_changed")
+        return names
 
     def get_code(self, fullname):
         # Bypass bytecode caches and filesystem lookups during execution.
         return self.source_to_code(self._source, self.path)
 
-    def attests(self, module, digest):
+    def attests(self, module, digest, declared):
         return (
             self._module is not None
             and self._module() is module
@@ -310,6 +307,7 @@ class _VerifiedSourceLoader(importlib.machinery.SourceFileLoader):
             and module.__spec__.origin == self.path
             and module.__spec__.name == self.name
             and digest == self._digest
+            and self._initialized_with <= declared
         )
 
 
@@ -319,7 +317,14 @@ class _VerifiedModuleFinder:
         self._thread = get_ident()
 
     def find_spec(self, fullname, path=None, target=None):
-        if get_ident() != self._thread or fullname not in self._expected:
+        if get_ident() != self._thread:
+            return None
+        if fullname not in self._expected:
+            parent = fullname.rpartition(".")[0]
+            while parent:
+                if parent in self._expected:
+                    raise NotAllowed("migration_dependency_changed")
+                parent = parent.rpartition(".")[0]
             return None
         if (
             importlib.machinery.BuiltinImporter.find_spec(fullname) is not None
@@ -332,13 +337,69 @@ class _VerifiedModuleFinder:
         source, digest = _module_source(spec)
         if digest != self._expected[fullname]:
             raise NotAllowed("migration_dependency_changed")
-        loader = _VerifiedSourceLoader(spec, source, digest)
+        loader = _VerifiedSourceLoader(spec, source, digest, self._expected)
         return importlib.util.spec_from_file_location(
             fullname,
             spec.origin,
             loader=loader,
             submodule_search_locations=spec.submodule_search_locations,
         )
+
+
+def _verify_imported(module, name, expected, verified, *, exact):
+    if exact:
+        if name in expected and module is not verified.get(name):
+            raise NotAllowed("migration_dependency_changed")
+        return
+
+    prefix = ""
+    for part in name.split("."):
+        if prefix:
+            module = vars(module).get(part) if module is not None else None
+        prefix = f"{prefix}.{part}" if prefix else part
+        if prefix in expected and (
+            prefix not in verified or module is not verified[prefix]
+        ):
+            raise NotAllowed("migration_dependency_changed")
+
+
+def _from_members(namespace, fromlist):
+    for member in fromlist:
+        if member != "*":
+            yield member
+            continue
+        if "__all__" not in namespace:
+            yield from (name for name in namespace if not name.startswith("_"))
+            continue
+        exports = namespace["__all__"]
+        if type(exports) not in {list, tuple} or any(
+            type(item) is not str for item in exports
+        ):
+            raise NotAllowed("migration_dependency_changed")
+        yield from exports
+
+
+def _verify_from_members(module, name, fromlist, load_exact):
+    # Python can import a missing member as a submodule. Resolve that route
+    # explicitly so the importer's usual from-list fallback cannot load it
+    # before the runner checks its fully qualified name.
+    if type(module) is not ModuleType:
+        raise NotAllowed("migration_dependency_changed")
+    namespace = vars(module)
+    for member in tuple(_from_members(namespace, fromlist)):
+        value = namespace.get(member, _UNLOADED)
+        if value is _UNLOADED:
+            qualified = f"{name}.{member}"
+            child = load_exact(qualified)
+            if namespace.get(member, _UNLOADED) is not child:
+                raise NotAllowed("migration_dependency_changed")
+            continue
+        if isinstance(value, ModuleType):
+            qualified = vars(value).get("__name__")
+            if type(qualified) is not str or sys.modules.get(qualified) is not value:
+                raise NotAllowed("migration_dependency_changed")
+            if load_exact(qualified) is not value:
+                raise NotAllowed("migration_dependency_changed")
 
 
 class PythonMigrationRunner:
@@ -357,7 +418,7 @@ class PythonMigrationRunner:
         ):
             raise NotAcceptable("invalid_migration", "Invalid declared module names")
         self._modules = tuple(sorted(modules))
-        self._resolver = _LocalResolver() if resolver is None else resolver
+        self._resolver = _LocalResolver(self._modules) if resolver is None else resolver
 
     def runtime_manifest(self) -> str:
         with migration_callback():
@@ -389,25 +450,40 @@ class PythonMigrationRunner:
         info = invocation.script
         expected = dict(manifest["modules"])
 
-        def verified_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if level or (name not in _INTRINSIC_MODULES and name not in expected):
+        def load(name, *, exact):
+            if name not in _INTRINSIC_MODULES and name not in expected:
                 raise NotAllowed("migration_dependency_changed")
             if isinstance(self._resolver, _LocalResolver):
-                return self._resolver.import_module(
-                    name, globals, locals, fromlist, expected
-                )
+                return self._resolver.import_module(name, expected, exact=exact)
             if (
                 name in expected
                 and self._resolver.module_digest(name) != expected[name]
             ):
                 raise NotAllowed("migration_dependency_changed")
-            result = builtins.__import__(name, globals, locals, fromlist, level)
+            importer = importlib.import_module if exact else builtins.__import__
+            result = importer(name)
             if (
                 name in expected
                 and self._resolver.module_digest(name) != expected[name]
             ):
                 raise NotAllowed("migration_dependency_changed")
+            verified = {
+                qualified: sys.modules.get(qualified, _UNLOADED)
+                for qualified in expected
+                if qualified == name or name.startswith(qualified + ".")
+            }
+            _verify_imported(result, name, expected, verified, exact=exact)
             return result
+
+        def verified_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if level:
+                raise NotAllowed("migration_dependency_changed")
+            module = load(name, exact=bool(fromlist))
+            if fromlist:
+                _verify_from_members(
+                    module, name, fromlist, lambda child: load(child, exact=True)
+                )
+            return module
 
         namespace = {
             "__name__": "gyldan.stored_migration",
@@ -482,7 +558,8 @@ class PythonMigrationRunner:
                 reason = (
                     error.reason
                     if isinstance(error, NotAcceptable)
-                    and error.reason in {
+                    and error.reason
+                    in {
                         "invalid_migration_result",
                         "validator_failed",
                         "wrong_key_kind",

@@ -556,3 +556,223 @@ class Split:
     invocation, old, new = setup_pair(runner, source)
     runner.invoke(invocation, old, new)
     assert new.get("minutes").value == 9
+
+
+@pytest.fixture
+def package_dependency(tmp_path, monkeypatch):
+    import sys
+
+    name = "_gyldan_migration_test_package"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    package = tmp_path / name
+    package.mkdir()
+    initializer = package / "__init__.py"
+    initializer.write_bytes(b"")
+    child = package / "child.py"
+    child.write_bytes(b"VALUE = 7\n")
+    try:
+        yield name, initializer, child
+    finally:
+        sys.modules.pop(f"{name}.child", None)
+        sys.modules.pop(name, None)
+
+
+def import_source(import_statement, expression):
+    return f"""{import_statement}
+
+class Split:
+    def migrator(self, old, new):
+        new.minutes = {expression}
+"""
+
+
+@pytest.mark.parametrize("star", [False, True])
+def test_from_import_refuses_undeclared_package_child_before_loading(
+    package_dependency, star
+):
+    import sys
+
+    name, initializer, child = package_dependency
+    if star:
+        initializer.write_bytes(b"__all__ = ['child']\n")
+    member = "*" if star else "child"
+    source = import_source(f"from {name} import {member}", "child.VALUE")
+    runner = PythonMigrationRunner(modules=(name,))
+    invocation, old, new = setup_pair(runner, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert f"{name}.child" not in sys.modules
+
+    child.write_bytes(b"VALUE = 88\n")
+    sys.modules.pop(name)
+    fresh_runner = PythonMigrationRunner(modules=(name,))
+    assert fresh_runner.runtime_manifest() == invocation.script.runtime_manifest
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        fresh_runner.invoke(invocation, old, new)
+    assert f"{name}.child" not in sys.modules
+    assert not new.writes
+
+
+@pytest.mark.parametrize("star", [False, True])
+def test_from_import_verifies_declared_child_and_refuses_disk_replacement(
+    package_dependency, star
+):
+    name, initializer, child = package_dependency
+    if star:
+        initializer.write_bytes(b"__all__ = ['child']\n")
+        source = import_source(f"from {name} import *", "child.VALUE")
+    else:
+        source = import_source(
+            f"from {name} import child as conversion", "conversion.VALUE"
+        )
+    runner = PythonMigrationRunner(modules=(name, f"{name}.child"))
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+    child.write_bytes(b"VALUE = 88\n")
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+    assert len(new.writes) == 1
+
+
+def test_from_import_refuses_an_already_loaded_undeclared_exported_module(
+    package_dependency,
+):
+    import sys
+    from importlib import import_module
+
+    name, initializer, _ = package_dependency
+    initializer.write_bytes(b"VALUE = 7\n")
+    runner = PythonMigrationRunner(modules=(name,))
+    control = import_source(f"from {name} import VALUE", "VALUE")
+    invocation, old, new = setup_pair(runner, control)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+    sys.modules[name].conversion = import_module(f"{name}.child")
+    source = import_source(f"from {name} import conversion", "conversion.VALUE")
+    invocation, old, new = setup_pair(runner, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert sys.modules[f"{name}.child"].VALUE == 7
+    assert not new.writes
+
+
+def test_package_initializer_requires_attested_descendants_for_scalar_exports(
+    package_dependency,
+):
+    import sys
+
+    name, initializer, _ = package_dependency
+    initializer.write_bytes(b"from .child import VALUE\n")
+    source = import_source(f"from {name} import VALUE", "VALUE")
+    incomplete_runner = PythonMigrationRunner(modules=(name,))
+    invocation, old, new = setup_pair(incomplete_runner, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        incomplete_runner.invoke(invocation, old, new)
+    assert f"{name}.child" not in sys.modules
+    assert not new.writes
+
+    runner = PythonMigrationRunner(modules=(name, f"{name}.child"))
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        incomplete_runner.runtime_manifest()
+
+
+def test_from_import_refuses_stale_alias_for_a_declared_child(package_dependency):
+    import sys
+    from types import ModuleType
+
+    name, _, _ = package_dependency
+    qualified = f"{name}.child"
+    runner = PythonMigrationRunner(modules=(name, qualified))
+    control = import_source(f"from {name} import child", "child.VALUE")
+    invocation, old, new = setup_pair(runner, control)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+    stale = ModuleType(qualified)
+    stale.VALUE = 88
+    sys.modules[name].conversion = stale
+    source = import_source(f"from {name} import conversion", "conversion.VALUE")
+    invocation, old, new = setup_pair(runner, source)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert not new.writes
+
+
+@pytest.mark.parametrize("member", ["VALUE", "*"])
+def test_from_import_keeps_ordinary_verified_package_attributes(
+    package_dependency, member
+):
+    name, initializer, _ = package_dependency
+    initializer.write_bytes(b"VALUE = 7\n")
+    runner = PythonMigrationRunner(modules=(name,))
+    source = import_source(f"from {name} import {member}", "VALUE")
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+
+def test_host_provenance_can_attest_a_preloaded_module_alias(package_dependency):
+    import math
+    import sys
+    from importlib import import_module
+
+    name, initializer, _ = package_dependency
+    initializer.write_bytes(b"import math as arithmetic\n")
+    package = import_module(name)
+    attested = {name: (package, "b" * 64), "math": (math, "c" * 64)}
+
+    class HostResolver:
+        def environment_digest(self):
+            return "a" * 64
+
+        def module_digest(self, qualified):
+            module, digest = attested[qualified]
+            assert sys.modules[qualified] is module
+            return digest
+
+    runner = PythonMigrationRunner(modules=(name, "math"), resolver=HostResolver())
+    source = import_source(f"from {name} import arithmetic", "arithmetic.isqrt(81)")
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 9
+
+
+def test_host_resolver_dotted_import_rejects_stale_parent_alias(package_dependency):
+    import sys
+    from importlib import import_module
+    from types import ModuleType
+
+    name, _, _ = package_dependency
+    qualified = f"{name}.child"
+    child = import_module(qualified)
+    attested = {name: (sys.modules[name], "b" * 64), qualified: (child, "c" * 64)}
+
+    class HostResolver:
+        def environment_digest(self):
+            return "a" * 64
+
+        def module_digest(self, declared):
+            module, digest = attested[declared]
+            assert sys.modules[declared] is module
+            return digest
+
+    runner = PythonMigrationRunner(modules=(name, qualified), resolver=HostResolver())
+    source = import_source(f"import {qualified} as conversion", "conversion.VALUE")
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+
+    stale = ModuleType(qualified)
+    stale.VALUE = 88
+    sys.modules[name].child = stale
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 7
+    assert len(new.writes) == 1
