@@ -1161,7 +1161,15 @@ def stage_schema_change(
 
 
 def run_migrations(handle: ObjectHandle, concept) -> int:
-    """Stage a concept's pending conversions together in the active transaction."""
+    """Stage pending conversions for a concept and its derived concepts.
+
+    Supply a concept name or a concept object from this handle. The handle
+    must have an active writable transaction. Return the number of records
+    newly converted by this call. Already staged or applied records do not count.
+
+    If conversion or validation fails, none of the batch is staged. Earlier
+    pending work stays in the transaction, which the caller commits or rolls back.
+    """
     transaction = handle._writable()
     concept_id = handle._concept(concept)
     transaction._flush()

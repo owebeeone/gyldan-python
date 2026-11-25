@@ -1,6 +1,7 @@
 # gyldan-python
 
-Python 3.12+ objects, transactions, queries and folders over `gyldan-core-py`.
+Python 3.12+ objects, transactions, queries, folders and schema migrations over
+`gyldan-core-py`.
 The object layer runs on `gyldan-test-py` without any C++ module. Classes are
 generated from committed concept metadata using released YIDL templates.
 
@@ -35,11 +36,91 @@ to the handle. Annotate a property with a declared class for a reference to
 that concept. Set `required=True` when declaring a new field. Create data objects
 through the handle after committing the schema.
 
-The distribution supplies the pure object layer. The separate `gyldan-shared-py`
-plugin exposes native file-backed catalog/session and logging controls; full
-native Core model handles and migrations remain separate work, not emulated here.
-See `dev-docs/IMPLEMENTATION.md` for the shared API, tagged map keys, provenance
-and validation scope.
+The distribution supplies the pure object layer. The `gyldan-shared-py` plugin
+supplies native Core handles, file-backed catalogs and logging controls.
+See the implementation notes for provider boundaries, tagged map keys,
+provenance and validation scope. [Implementation](dev-docs/IMPLEMENTATION.md).
+
+## Schema migrations
+
+Install the migration vocabulary in a transaction. Configure a runner on the
+idle handle when you trust the stored Python source. Preflight reads the
+committed views. An eligible report supplies the token that lets the caller
+stage the new definition and its Migration record in one transaction.
+
+This Reference-provider example renames a note's `body` to `text`. The converter
+reads only the record being migrated.
+
+```python
+from gyldan import ObjectHandle, concept
+from gyldan.migrations import (
+    check_migrations,
+    configure_runner,
+    install,
+    prepare_schema_change,
+    run_migrations,
+    stage_schema_change,
+)
+from gyldan_testing import MemoryStorage
+
+database = MemoryStorage()
+handle = ObjectHandle(database.get_handle("notes"))
+configure_runner(handle)
+
+@concept
+class Note:
+    body: str
+
+with handle.transaction():
+    install(handle)
+    handle.define(Note)
+with handle.transaction():
+    note = handle.create("Note", body="First draft")
+
+@concept(name="Note")
+class RevisedNote:
+    text: str
+
+source = """\
+class RenameBody:
+    def migrator(self, old, new):
+        new.text = old.body
+"""
+prepared = prepare_schema_change(handle, {
+    "name": "rename_body",
+    "definition": RevisedNote,
+    "migrator": {"source": source, "class_name": "RenameBody"},
+})
+report = check_migrations(prepared)
+assert report.eligible
+with handle.transaction() as transaction:
+    stage_schema_change(transaction, prepared, report.token)
+
+with handle.transaction():
+    assert run_migrations(handle, "Note") == 1
+    assert note.text == "First draft"
+    handle.rollback()
+
+with handle.transaction():
+    assert run_migrations(handle, handle.get_concept("Note")) == 1
+    assert run_migrations(handle, "Note") == 0
+```
+
+Call `run_migrations` in an active writable transaction. Pass a concept name
+or a concept object from the same handle to select visible instances of that
+concept and its derived concepts. The return value counts newly converted
+records. Already staged or applied records do not count. A successful run
+remains pending until the caller commits. A conversion or validation failure
+discards that run's entire batch and leaves earlier work in the caller's
+transaction. If the exception leaves a transaction context, that context
+rolls back the transaction.
+
+A live read can also stage a conversion. When it starts a transaction, use
+`handle.commit()` or `handle.rollback()` to end the attempt, or enter a normal
+transaction context to adopt it. Fixed historical views keep their captured
+data and definitions.
+
+## Diagnostics
 
 Diagnostic configuration forwards to the selected provider:
 

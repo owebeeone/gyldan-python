@@ -1,9 +1,9 @@
 # Pure object-layer implementation
 
-The `gyldan` package now runs over public Core Py APIs using Test Py as its
-reference provider. Native modules, filesystem factories, recovery and migrations
-are not imported or emulated. Production dependencies are Core Py, released
-YIDL 0.1.4 and Astichi 1.1.5; Test Py and pytest are test dependencies only.
+The `gyldan` package runs over public Core Py APIs using Test Py as its reference
+provider. The Shared Python plugin supplies native Core handles, file-backed
+catalogs and recovery. Production dependencies are Core Py, released YIDL 0.1.4
+and Astichi 1.1.5. Test Py and pytest are test dependencies.
 
 ## Probe adaptation
 
@@ -50,9 +50,9 @@ Full ancestor versions and transaction revisions participate in freshness.
 `current(obj)` is a stable read-only committed-values facade, not a permanently
 frozen historical object; references return their corresponding facades.
 
-Writes require an explicit transaction. Scalar/collection edits retain typed
-original/staged values, and flushing writes only changed entries. A query flush
-does not commit; reverting an earlier flush restores provider staging before
+Writes require an active writable transaction. Scalar/collection edits retain
+typed original/staged values, and flushing writes only changed entries. A query
+flush does not commit; reverting an earlier flush restores provider staging before
 no-op detection. Body/definite failures clear local edits and roll back;
 rollback cleanup errors do not replace the original failure. Commit I/O failure
 retains local edits and unread provider state, permanently refusing mutations.
@@ -83,6 +83,28 @@ in Core Py's [API addendum](../../gyldan-core-py/dev-docs/CATALOG_AND_HISTORY_AP
 The [rollback validation report](STAGING_ROLLBACK_VALIDATION.md) records the
 completed 15-profile GCI run and its native integration limits.
 
+## Schema migrations
+
+`gyldan.migrations` configures an endpoint runner, installs the migration
+vocabulary in a caller transaction, and normalizes detached schema proposals.
+The provider assesses committed views and binds the eligible token to the
+publishing endpoint. Explicit staging uses the caller's active transaction to
+publish the schema and exact-definition Migration record together. The Python
+runner executes stored converter classes with separate old and target record
+views. The supported converters read data only from the record being migrated.
+
+A live conversion refreshes held references in their owning ObjectHandle.
+An eligible read can create a migration transaction, which the caller can end
+directly or adopt through `handle.transaction()`. Fixed reads keep their
+captured schema and data. Bulk `run_migrations(handle, concept)` requires an
+existing writable transaction and flushes earlier accepted edits before provider
+admission. A concept name or a concept object from the same handle selects
+visible instances of the concept and its derived concepts. The provider stages
+one batch and returns the number of newly converted records, so repeated runs
+skip already staged or applied conversions. A conversion or validation failure
+adds none of that batch. The caller owns earlier pending work and decides
+whether to commit or roll back. [Runnable example](../README.md#schema-migrations).
+
 ## Map-key decision
 
 Maps follow Query's tagged variants, superseding the earlier homogeneous-map
@@ -96,21 +118,20 @@ introduced. Lists still use ordinary integer positions.
 
 ## Current boundaries
 
-This implements the metadata-driven object/query/folder path; it does not
-claim the complete native `gyldan-python` requirements. `ObjectHandle.define`
-accepts decorated scalar and reference declarations and reconciles local field
-additions, removals, type changes and validator additions or replacements.
-This implements the class-to-schema direction of PY-26.
+This implements metadata-driven objects, queries, folders and record-local
+schema migrations. `ObjectHandle.define` accepts decorated scalar and reference
+declarations and reconciles local field additions, removals, type changes and
+validator additions or replacements. This implements the class-to-schema
+direction of PY-26.
 
 Where the requirements leave a choice open, this version keeps probe-compatible
-behavior or refuses unsafe ambiguity. Retained objects from a structural schema
-change refuse with `definition_changed`; look them up again. Separate `at` calls
-have separate ObjectHandles. Same-database cross-handle scalar references are
-rebound to the owner's canonical object; query operands/folder entries require
-the same ObjectHandle. These local behavior choices do not freeze the eventual
-provider-wide policies. Missing object attributes use PY-82's default-or-None
-rule. Generated code is cached in-process only.
+behavior or refuses unsafe ambiguity. Retained objects from ordinary structural
+definition edits can refuse with `definition_changed` and require another lookup.
+Separate `at` calls have separate ObjectHandles. Same-database cross-handle
+scalar references are rebound to the owner's canonical object. Query operands
+and folder entries require the same ObjectHandle. These local behavior choices
+do not freeze the eventual provider-wide policies. Missing object attributes
+use PY-82's default-or-None rule. Generated code is cached in-process only.
 
 Core/Test Py cross-layer history ordering remains unresolved as before. Native
-factory/lifecycle/GIL/OS-fault tests and native provider implementations of the
-expanded ABCs remain separate work. See [validation](VALIDATION.md).
+qualification lives with the corresponding provider. See [validation](VALIDATION.md).
