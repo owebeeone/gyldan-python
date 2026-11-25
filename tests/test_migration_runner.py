@@ -11,6 +11,7 @@ from gyldan_core import (
     MigrationInvocation,
     MigrationMode,
     MigrationSchemaSnapshot,
+    NotAcceptable,
     NotAllowed,
     PropertyDescriptor,
     PropertyType,
@@ -221,6 +222,38 @@ def test_loader_and_execute_errors_preserve_context(source, phase, reason):
     assert not in_migration_callback()
 
 
+@pytest.mark.parametrize(
+    ("body", "expected", "cause"),
+    [
+        ("new.minutes = -1", "validator_failed", NotAcceptable),
+        (
+            "try:\n"
+            "            new.minutes = -1\n"
+            "        except ValueError:\n"
+            "            assert new.minutes is None\n"
+            "        raise RuntimeError('independent converter error')",
+            "migration_failed",
+            RuntimeError,
+        ),
+    ],
+)
+def test_assignment_refusal_is_reported_only_when_it_escapes(body, expected, cause):
+    source = f"class Split:\n    def migrator(self, old, new):\n        {body}\n"
+    runner = PythonMigrationRunner()
+    invocation, old, new = setup_pair(runner, source)
+
+    def reject_assignment(name, value, key=None):
+        assert name == "minutes" and value.value == -1 and key == QueryKey(None)
+        raise NotAcceptable("validator_failed")
+
+    new.set = reject_assignment
+    with pytest.raises(MigrationFailed) as failure:
+        runner.invoke(invocation, old, new)
+    assert failure.value.reason == expected
+    assert isinstance(failure.value.__cause__, cause)
+    assert not new.writes and new.get("minutes") is None
+
+
 def test_runner_refuses_changed_artifact_before_loading():
     class Resolver:
         digest = "a" * 64
@@ -295,3 +328,231 @@ class Split:
     assert dune.tags == ("sf", "classic", "accepted tag")
     assert dune.ratings == {1: 4}
     assert new.get("minutes").value == 2
+
+
+@pytest.fixture
+def dependency(tmp_path, monkeypatch):
+    import sys
+
+    name = "_gyldan_migration_test_dependency"
+    monkeypatch.syspath_prepend(str(tmp_path))
+    path = tmp_path / f"{name}.py"
+    path.write_bytes(b"VALUE = 7\n")
+    try:
+        yield name, path
+    finally:
+        sys.modules.pop(name, None)
+
+
+def dependency_source(name):
+    return f"""import {name}
+
+class Split:
+    def migrator(self, old, new):
+        new.minutes = {name}.VALUE
+"""
+
+
+def test_prepare_refuses_replaced_artifact_for_a_preloaded_dependency(
+    dependency, world
+):
+    from importlib import import_module
+
+    from gyldan.migrations import configure_runner, prepare_schema_change
+
+    from gyldan import concept
+
+    name, path = dependency
+    loaded = import_module(name)
+    path.write_bytes(b"VALUE = 8\n")
+    assert import_module(name) is loaded and loaded.VALUE == 7
+
+    @concept(name="Book")
+    class Replacement:
+        title: str
+
+    _, _, handle, *_ = world
+    configure_runner(handle, PythonMigrationRunner(modules=(name,)))
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        prepare_schema_change(
+            handle,
+            {
+                "definition": Replacement,
+                "migrator": {"source": dependency_source(name), "class_name": "Split"},
+            },
+        )
+
+
+def test_verified_source_load_ignores_stale_bytecode_and_reuses_unchanged_code(
+    dependency,
+):
+    import os
+    import py_compile
+
+    name, path = dependency
+    py_compile.compile(str(path), doraise=True)
+    stamp = path.stat()
+    path.write_bytes(b"VALUE = 8\n")
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    runner = PythonMigrationRunner(modules=(name,))
+    invocation, old, new = setup_pair(runner, dependency_source(name))
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 8
+
+    next_runner = PythonMigrationRunner(modules=(name,))
+    assert next_runner.runtime_manifest() == invocation.script.runtime_manifest
+    next_runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 8
+
+    path.write_bytes(b"VALUE = 9\n")
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        next_runner.runtime_manifest()
+
+
+def test_verified_import_detects_replacement_between_verification_and_execution(
+    dependency, monkeypatch
+):
+    import sys
+
+    from gyldan.migrations import _VerifiedSourceLoader
+
+    name, path = dependency
+    runner = PythonMigrationRunner(modules=(name,))
+    invocation, old, new = setup_pair(runner, dependency_source(name))
+    get_code = _VerifiedSourceLoader.get_code
+
+    def replace_artifact(loader, fullname):
+        assert fullname == name
+        path.write_bytes(b"VALUE = 8\n")
+        return get_code(loader, fullname)
+
+    monkeypatch.setattr(_VerifiedSourceLoader, "get_code", replace_artifact)
+    with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+        runner.invoke(invocation, old, new)
+    assert sys.modules[name].VALUE == 7
+    assert not new.writes
+
+
+def test_preflight_facade_refuses_an_active_publisher(world):
+    from gyldan.migrations import check_migrations, prepare_schema_change
+
+    from gyldan import concept
+
+    @concept(name="Book")
+    class Replacement:
+        title: str
+        label: str
+
+    _, _, handle, _, book, *_ = world
+    proposal = {"definition": Replacement}
+    prepared = prepare_schema_change(handle, proposal)
+    with handle.transaction():
+        book.title = "pending edit"
+        with pytest.raises(NotAllowed, match="transaction_open"):
+            prepare_schema_change(handle, proposal)
+        with pytest.raises(NotAllowed, match="transaction_open"):
+            check_migrations(prepared)
+    assert book.title == "pending edit"
+    assert check_migrations(prepared).complete
+
+
+def guarded_annotation():
+    raise AssertionError("test must supply its annotation callback")
+
+
+def test_facade_guards_authoring_callbacks_and_report_truth_testing(world, monkeypatch):
+    import sys
+
+    from gyldan.migrations import (
+        check_migrations,
+        configure_runner,
+        prepare_schema_change,
+    )
+    from gyldan_core import HandleEnum
+
+    from gyldan import concept
+
+    _, _, handle, _, book, *_ = world
+    publisher = handle.create_handle(HandleEnum.OVERLAY)
+    calls = []
+
+    def attempt(edit_source):
+        calls.append(edit_source)
+        for action in (
+            lambda: setattr(book, "title", "forbidden edit"),
+            lambda: handle._transaction.__exit__(None, None, None),
+        ):
+            with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                action()
+
+    def annotation():
+        attempt("annotation")
+        return str
+
+    class Resolver:
+        def environment_digest(self):
+            attempt("runtime")
+            return "a" * 64
+
+    class Cancel:
+        def __bool__(self):
+            attempt("decision")
+            return False
+
+    monkeypatch.setattr(
+        sys.modules[__name__], "guarded_annotation", annotation, raising=False
+    )
+
+    @concept(name="Book")
+    class Replacement:
+        title: "guarded_annotation()"
+        label: str
+
+    configure_runner(publisher, PythonMigrationRunner(resolver=Resolver()))
+    with handle.transaction():
+        book.title = "accepted edit"
+        prepared = prepare_schema_change(
+            publisher,
+            {
+                "definition": Replacement,
+                "migrator": {
+                    "source": "class Split:\n def migrator(self, old, new): pass\n",
+                    "class_name": "Split",
+                },
+            },
+        )
+        report = check_migrations(prepared, report=lambda row: Cancel())
+        assert not report.complete and not report.eligible and report.token is None
+        assert sum(count for _, count in report.counts) == 1
+        assert calls[0] == "annotation"
+        assert "runtime" in calls
+        assert calls[-1] == "decision"
+        assert calls.count("decision") == 1
+
+    assert book.title == "accepted edit"
+
+
+def test_host_resolver_can_attest_a_preloaded_native_dependency():
+    import math
+
+    class HostResolver:
+        def environment_digest(self):
+            return "a" * 64
+
+        def module_digest(self, name):
+            import sys
+
+            assert name == "math" and sys.modules[name] is math
+            return "b" * 64
+
+    runner = PythonMigrationRunner(modules=("math",), resolver=HostResolver())
+    source = """from math import isqrt
+
+class Split:
+    def migrator(self, old, new):
+        new.minutes = isqrt(81)
+"""
+    invocation, old, new = setup_pair(runner, source)
+    runner.invoke(invocation, old, new)
+    assert new.get("minutes").value == 9

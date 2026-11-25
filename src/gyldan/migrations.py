@@ -1,6 +1,7 @@
 """Read-only migration authoring and the trusted stored Python runner."""
 
 import builtins
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import keyword
@@ -13,6 +14,7 @@ from collections.abc import Callable, Mapping, MutableMapping, MutableSequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
+from threading import get_ident
 from typing import Protocol
 from uuid import uuid4
 
@@ -61,6 +63,10 @@ _RUNNER = "gyldan.python_migration.v1"
 _MAX_SOURCE = 1024 * 1024
 _MAX_MODULES = 256
 _BUILTIN_RUNNER = object()
+_UNLOADED = object()
+_INTRINSIC_MODULES = frozenset(
+    {"__future__", "gyldan", "gyldan.migrations", "gyldan_core"}
+)
 _PREPARED = {}
 
 
@@ -117,17 +123,95 @@ class _LocalResolver:
         return digest
 
     def module_digest(self, name):
-        try:
-            spec = importlib.util.find_spec(name)
-        except (ImportError, AttributeError, ValueError) as error:
-            raise NotAllowed("migration_dependency_changed", name) from error
-        if spec is None or spec.origin is None:
-            raise NotAllowed("migration_dependency_changed", name)
-        if spec.origin in {"built-in", "frozen"}:
+        module = sys.modules.get(name, _UNLOADED)
+        digest = self._module_digest(name, module)
+        if sys.modules.get(name, _UNLOADED) is not module:
+            raise NotAllowed("migration_dependency_changed")
+        return digest
+
+    def _module_digest(self, name, loaded):
+        spec = _module_spec(name)
+        if spec is None:
+            raise NotAllowed("migration_dependency_changed")
+        if spec.loader in {
+            importlib.machinery.BuiltinImporter,
+            importlib.machinery.FrozenImporter,
+        }:
+            if loaded is not _UNLOADED:
+                actual = getattr(loaded, "__spec__", None)
+                if actual is None or (actual.name, actual.origin, actual.loader) != (
+                    spec.name,
+                    spec.origin,
+                    spec.loader,
+                ):
+                    raise NotAllowed("migration_dependency_changed")
             return canonical_digest(
                 [name, spec.origin, self._file_digest(sys.executable)]
             ).hex()
-        return self._file_digest(spec.origin)
+
+        _, digest = _module_source(spec)
+        if loaded is not _UNLOADED:
+            actual = getattr(loaded, "__spec__", None)
+            loader = None if actual is None else actual.loader
+            if not isinstance(loader, _VerifiedSourceLoader) or not loader.attests(
+                loaded, digest
+            ):
+                raise NotAllowed("migration_dependency_changed")
+        return digest
+
+    def import_module(self, name, scope, local_scope, fromlist, expected):
+        if not expected:
+            return builtins.__import__(name, scope, local_scope, fromlist, 0)
+        parents = name.split(".")[:-1]
+        for index in range(1, len(parents) + 1):
+            parent = ".".join(parents[:index])
+            if parent not in expected and parent not in _INTRINSIC_MODULES:
+                raise NotAllowed("migration_dependency_changed")
+        self._verify_loaded(expected)
+        finder = _VerifiedModuleFinder(expected)
+        sys.meta_path.insert(0, finder)
+        try:
+            result = builtins.__import__(name, scope, local_scope, fromlist, 0)
+        finally:
+            sys.meta_path.remove(finder)
+        verified = self._verify_loaded(expected)
+        self._verify_imported(result, name, fromlist, expected, verified)
+        return result
+
+    def _verify_loaded(self, expected):
+        verified = {}
+        for name, digest in expected.items():
+            module = sys.modules.get(name, _UNLOADED)
+            if module is _UNLOADED:
+                continue
+            if self._module_digest(name, module) != digest:
+                raise NotAllowed("migration_dependency_changed")
+            verified[name] = module
+        return verified
+
+    @staticmethod
+    def _verify_imported(module, name, fromlist, expected, verified):
+        if fromlist:
+            if name in expected and module is not verified.get(name):
+                raise NotAllowed("migration_dependency_changed")
+            for member in fromlist:
+                child = f"{name}.{member}"
+                if (
+                    child in verified
+                    and vars(module).get(member) is not verified[child]
+                ):
+                    raise NotAllowed("migration_dependency_changed")
+            return
+
+        prefix = ""
+        for part in name.split("."):
+            if prefix:
+                module = vars(module).get(part) if module is not None else None
+            prefix = f"{prefix}.{part}" if prefix else part
+            if prefix in expected and (
+                prefix not in verified or module is not verified[prefix]
+            ):
+                raise NotAllowed("migration_dependency_changed")
 
     def environment_digest(self):
         package_roots = (
@@ -170,6 +254,91 @@ class _LocalResolver:
         return canonical_digest(
             [sys.version, runtime, packages, os.environ.get("ASTICHI_LOWER_ENGINE")]
         ).hex()
+
+
+def _module_spec(name):
+    package, separator, _ = name.rpartition(".")
+    if not separator:
+        return (
+            importlib.machinery.BuiltinImporter.find_spec(name)
+            or importlib.machinery.FrozenImporter.find_spec(name)
+            or importlib.machinery.PathFinder.find_spec(name)
+        )
+    parent = _module_spec(package)
+    if parent is None or parent.submodule_search_locations is None:
+        return None
+    return importlib.machinery.PathFinder.find_spec(
+        name, parent.submodule_search_locations
+    )
+
+
+def _module_source(spec):
+    if (
+        type(spec.loader) is not importlib.machinery.SourceFileLoader
+        or spec.origin is None
+    ):
+        # A source file can be compiled from the verified bytes. Native and
+        # custom loaders require separate host attestation of the running code.
+        raise NotAllowed("migration_dependency_changed")
+    try:
+        source = Path(spec.origin).read_bytes()
+    except OSError as error:
+        raise NotAllowed("migration_dependency_changed") from error
+    return source, sha256(source).hexdigest()
+
+
+class _VerifiedSourceLoader(importlib.machinery.SourceFileLoader):
+    def __init__(self, spec, source, digest):
+        super().__init__(spec.name, spec.origin)
+        self._source = source
+        self._digest = digest
+        self._module = None
+
+    def exec_module(self, module):
+        super().exec_module(module)
+        self._module = weakref.ref(module)
+
+    def get_code(self, fullname):
+        # Bypass bytecode caches and filesystem lookups during execution.
+        return self.source_to_code(self._source, self.path)
+
+    def attests(self, module, digest):
+        return (
+            self._module is not None
+            and self._module() is module
+            and isinstance(module.__spec__.origin, str)
+            and module.__spec__.origin == self.path
+            and module.__spec__.name == self.name
+            and digest == self._digest
+        )
+
+
+class _VerifiedModuleFinder:
+    def __init__(self, expected):
+        self._expected = expected
+        self._thread = get_ident()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if get_ident() != self._thread or fullname not in self._expected:
+            return None
+        if (
+            importlib.machinery.BuiltinImporter.find_spec(fullname) is not None
+            or importlib.machinery.FrozenImporter.find_spec(fullname) is not None
+        ):
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path)
+        if spec is None:
+            raise NotAllowed("migration_dependency_changed")
+        source, digest = _module_source(spec)
+        if digest != self._expected[fullname]:
+            raise NotAllowed("migration_dependency_changed")
+        loader = _VerifiedSourceLoader(spec, source, digest)
+        return importlib.util.spec_from_file_location(
+            fullname,
+            spec.origin,
+            loader=loader,
+            submodule_search_locations=spec.submodule_search_locations,
+        )
 
 
 class PythonMigrationRunner:
@@ -221,15 +390,24 @@ class PythonMigrationRunner:
         expected = dict(manifest["modules"])
 
         def verified_import(name, globals=None, locals=None, fromlist=(), level=0):
-            intrinsic = {"__future__", "gyldan", "gyldan.migrations", "gyldan_core"}
-            if level or (name not in intrinsic and name not in expected):
-                raise NotAllowed("migration_dependency_changed", name)
+            if level or (name not in _INTRINSIC_MODULES and name not in expected):
+                raise NotAllowed("migration_dependency_changed")
+            if isinstance(self._resolver, _LocalResolver):
+                return self._resolver.import_module(
+                    name, globals, locals, fromlist, expected
+                )
             if (
                 name in expected
                 and self._resolver.module_digest(name) != expected[name]
             ):
-                raise NotAllowed("migration_dependency_changed", name)
-            return builtins.__import__(name, globals, locals, fromlist, level)
+                raise NotAllowed("migration_dependency_changed")
+            result = builtins.__import__(name, globals, locals, fromlist, level)
+            if (
+                name in expected
+                and self._resolver.module_digest(name) != expected[name]
+            ):
+                raise NotAllowed("migration_dependency_changed")
+            return result
 
         namespace = {
             "__name__": "gyldan.stored_migration",
@@ -302,9 +480,16 @@ class PythonMigrationRunner:
                 }:
                     raise
                 reason = (
-                    "invalid_migration_result"
+                    error.reason
                     if isinstance(error, NotAcceptable)
-                    and error.reason == "invalid_migration_result"
+                    and error.reason in {
+                        "invalid_migration_result",
+                        "validator_failed",
+                        "wrong_key_kind",
+                        "wrong_reference_target",
+                        "wrong_value_kind",
+                        "value_too_large",
+                    }
                     else "migration_failed"
                 )
                 raise MigrationFailed(
@@ -647,8 +832,7 @@ def _proposal_script(handle, migrator):
     class_name = _identifier(migrator["class_name"], "converter class name")
     if handle._migration_runner is None:
         raise NotAllowed("migration_runner_unavailable")
-    with migration_callback():
-        manifest = handle._migration_runner.runtime_manifest()
+    manifest = handle._migration_runner.runtime_manifest()
     parse_canonical_json(manifest)
     return PythonMigrationScript(source, class_name, manifest, source_digest)
 
@@ -726,8 +910,9 @@ def prepare_schema_change(handle: ObjectHandle, proposal) -> PreparedMigration:
     """Normalize a proposal at the committed publishing view without opening a writer."""
     if handle._backend.in_transaction():
         raise NotAllowed("transaction_open")
-    normalized, source_view = _normalize(handle, proposal)
-    prepared = handle._backend.prepare_schema_change(normalized)
+    with migration_callback():
+        normalized, source_view = _normalize(handle, proposal)
+        prepared = handle._backend.prepare_schema_change(normalized)
     if source_view is not None:
         publisher = source_view.layers[0].handle_uuid
         if dict(prepared.versions).get(publisher) != source_view:
@@ -751,14 +936,17 @@ def check_migrations(
     endpoint = _PREPARED.get(id(prepared))
     if endpoint is None or endpoint[0]() is not prepared:
         raise NotAllowed("migration_token_stale")
+    backend = endpoint[1]._backend
+    if backend.in_transaction():
+        raise NotAllowed("transaction_open")
 
     def deliver(row):
         if report is None:
             return True
         with migration_callback():
-            return report(row)
+            return bool(report(row))
 
-    assessment = endpoint[1]._backend.check_migrations(prepared, deliver)
+    assessment = backend.check_migrations(prepared, deliver)
     return MigrationReport(
         assessment.complete,
         assessment.eligible,

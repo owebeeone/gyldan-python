@@ -611,7 +611,11 @@ gyldan-python is gyldan for Python programs. It has two parts:
   top-level class name. The runner verifies their runtime identity, creates
   the class with no arguments, and calls `migrator(old, new)`. The method
   returns `None`. The old and new objects use separate schema-bound
-  generated classes with the same instance and concept identities.
+  generated classes with the same instance and concept identities. The
+  local resolver compiles declared Python dependencies from their verified
+  source bytes. Certification of native extensions and modules loaded by
+  an external loader requires a host resolver that can attest the running
+  module.
 - **PY-32.** *Publication gate.* The caller explicitly supplies the
   transaction when staging an eligible schema change. The provider stages
   the schema and a Migration record linking the exact definitions together.
