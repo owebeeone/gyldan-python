@@ -375,7 +375,7 @@ class ObjectHandle(_ClassSpace):
         view._migration_runner = self._migration_runner
         return view
 
-    def create_handle(self, mode, *, parents=()):
+    def create_handle(self, mode, *, parents=(), bplus_node_size=8, radix_node_size=64):
         reject_migration_reentry()
         if not isinstance(parents, (tuple, list)) or any(
             not isinstance(p, ObjectHandle) for p in parents
@@ -383,7 +383,8 @@ class ObjectHandle(_ClassSpace):
             raise NotAcceptable("invalid_parents")
         child = ObjectHandle(
             self._backend.create_handle(
-                mode, parents=tuple(p._backend for p in parents)
+                mode, parents=tuple(p._backend for p in parents),
+                bplus_node_size=bplus_node_size, radix_node_size=radix_node_size,
             )
         )
         child._migration_runner = self._migration_runner
