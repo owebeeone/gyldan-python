@@ -76,6 +76,40 @@ class LibraryCase(unittest.TestCase):
 
 
 class QueryTest(LibraryCase):
+    def test_order_replaces_terms_and_preserves_filter(self):
+        q = self.q
+        ordered = q.order_by(q.pages.desc(), q.title.asc())
+        self.assertEqual(list(ordered), [self.emma, self.dune, self.blank])
+        self.assertIs(ordered.first(), self.emma)
+        selected = q.where(q.pages.exists()).order_by(q.pages.asc(missing="first"))
+        self.assertEqual(list(selected), [self.dune, self.emma])
+        self.assertEqual(list(ordered.where(q.title.exists())), [self.emma, self.dune])
+        self.assertEqual(list(ordered.order_by()), list(q))
+        self.assertEqual(list(q.order_by(q["isbn"].asc())), [self.dune, *sorted(
+            (self.emma, self.blank), key=instance_id
+        )])
+
+    def test_order_refuses_incompatible_terms(self):
+        q = self.q
+        for term in (q.tags, q.ratings["amy"], q.author):
+            with self.assertRaises(TypeError):
+                term.asc()
+        with self.assertRaises(ValueError):
+            q.pages.asc(missing="middle")
+        other = ObjectHandle(self.backend.at(self.backend.get_version()))
+        with self.assertRaises(ValueError):
+            q.order_by(query(other.get_class("Book")).pages.asc())
+
+    def test_order_field_can_share_the_query_method_name(self):
+        with self.handle.transaction():
+            book = self.handle.get_concept("Book")
+            book.properties["order_by"] = self.prop("order_by", "string")
+        q = query(self.handle.get_class("Book"))
+        self.assertEqual(
+            [instance_id(book) for book in q.order_by(q["order_by"].asc())],
+            sorted(map(instance_id, (self.dune, self.emma, self.blank))),
+        )
+
     def test_a_query_with_no_condition_lists_every_instance(self):
         self.assertEqual(self.titles(self.q), ["-", "Dune", "Emma"])
         people = query(self.handle.get_class("Person"))

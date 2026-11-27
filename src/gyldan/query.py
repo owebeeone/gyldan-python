@@ -21,7 +21,9 @@ forwarded unchanged to the provider with carried result metadata. See
 dev-docs/design/gyld_python_api_design.md, section 2.6.
 """
 
-from gyldan_core import PropertyType, PropertyValue, QueryKey
+from dataclasses import dataclass
+
+from gyldan_core import PropertyType, PropertyValue, QueryKey, SortTerm
 from gyldan_core.query import Bound, Look, LookKind
 from gyldan_core.query import Condition as CoreCondition
 from gyldan_core.query import Test as CoreTest
@@ -105,6 +107,12 @@ class Condition:
         return f"Condition({self._tree!r})"
 
 
+@dataclass(frozen=True)
+class _OrderTerm:
+    facts: object
+    term: SortTerm
+
+
 class PropertyTerm:
     """One property of a query's class, or one entry of a list or map property."""
 
@@ -116,6 +124,25 @@ class PropertyTerm:
         self._property = prop
         self._key = key
         self._shape = shape if shape is not None else prop.shape
+
+    def _order(self, descending, missing):
+        if self._key is not None or self._shape != "scalar":
+            raise TypeError("query order requires a keyless scalar property")
+        if self._property.property_type not in _ORDERED_TYPES:
+            raise TypeError("query order requires a concretely ordered property type")
+        if type(missing) is not str or missing not in ("first", "last"):
+            raise ValueError("missing must be 'first' or 'last'")
+        return _OrderTerm(
+            self._facts, SortTerm(self._property.storage_name, descending, missing)
+        )
+
+    def asc(self, *, missing="last"):
+        """Sort ascending, placing missing values last unless requested first."""
+        return self._order(False, missing)
+
+    def desc(self, *, missing="last"):
+        """Sort descending, placing missing values last unless requested first."""
+        return self._order(True, missing)
 
     # ---- What the term looks at ------------------------------------------------
 
@@ -344,17 +371,22 @@ class Query:
     starts.
     """
 
-    __slots__ = ("__cls", "__facts", "__tree")
+    __slots__ = ("__cls", "__facts", "__tree", "__order")
 
-    def __init__(self, cls, facts, tree):
+    def __init__(self, cls, facts, tree, order=()):
         self.__cls = cls
         self.__facts = facts
         self.__tree = tree
+        self.__order = order
 
     def __getattr__(self, name):
         prop = self.__facts.properties.get(name)
         if prop is None:
             raise AttributeError(f"{self.__cls.__name__} has no property {name!r}")
+        return PropertyTerm(self.__facts, prop)
+
+    def __getitem__(self, name):
+        prop = self.__facts.properties[name]
         return PropertyTerm(self.__facts, prop)
 
     def where(self, condition):
@@ -367,14 +399,29 @@ class Query:
             tree = condition._tree
         else:
             tree = (Condition(self.__facts, self.__tree) & condition)._tree
-        return Query(self.__cls, self.__facts, tree)
+        return Query(self.__cls, self.__facts, tree, self.__order)
+
+    def order_by(self, *terms):
+        """Replace the result order. With no terms, restore listing order."""
+        for term in terms:
+            if not isinstance(term, _OrderTerm):
+                raise TypeError("order_by() takes asc() or desc() terms")
+            if term.facts is not self.__facts:
+                raise ValueError("the sort term belongs to another class or view")
+        return Query(self.__cls, self.__facts, self.__tree, tuple(term.term for term in terms))
 
     def __iter__(self):
         handle = self.__facts.handle()
         transaction = handle._sync_transaction()
         if transaction is not None and (transaction.participants or transaction.failure):
             transaction._flush()
-        if self.__tree is None:
+        if self.__order:
+            found = handle._read_from_provider(
+                handle._backend.find, self.__facts.concept_id,
+                self.__tree if self.__tree is not None else CoreCondition.all_of(),
+                order=self.__order,
+            )
+        elif self.__tree is None:
             found = handle._read_from_provider(
                 handle._backend.instances_of, self.__facts.concept_id
             )
@@ -395,7 +442,8 @@ class Query:
         return next(iter(self), None)
 
     def __repr__(self):
-        return f"Query({self.__cls.__name__}, {self.__tree!r})"
+        order = f", order={self.__order!r}" if self.__order else ""
+        return f"Query({self.__cls.__name__}, {self.__tree!r}{order})"
 
 
 __all__ = ["Condition", "PropertyTerm", "Query", "query"]
