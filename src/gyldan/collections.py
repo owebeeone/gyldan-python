@@ -119,7 +119,10 @@ class MapView(MutableMapping):
         values[key] = self._object._state._collection_entry(prop, value)
 
     def __delitem__(self, key):
-        del self._values(writing=True)[key]
+        _, values = self._bound(writing=True)
+        key = values._key(key)
+        del values[key]
+        self._object._state.map_entry_deleted(self._name, key)
 
     def __eq__(self, other):
         return isinstance(other, Mapping) and self._values() == other

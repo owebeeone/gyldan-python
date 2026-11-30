@@ -156,7 +156,7 @@ class TargetView:
         self.conversions += 1
         return True
 
-    def reading(self, identity, name, *, cached, entries, committed):
+    def reading(self, identity, name, *, cached, entries, committed, entry_order="canonical"):
         metadata = self.describe_instance(identity, committed=committed)
         properties = metadata.descriptors[metadata.concept_id].properties
         definition = next((prop for prop in properties if prop.name == name), None)
@@ -165,7 +165,7 @@ class TargetView:
         if metadata.migration_aware and not committed:
             self.get_instance(identity)
         reading = self.backend.reading(
-            identity, name, entries=entries, committed=committed
+            identity, name, entries=entries, committed=committed, entry_order=entry_order
         )
         return replace(
             reading,

@@ -742,6 +742,10 @@ class _ReadView:
         self._check()
         return self._raw.keys(property)
 
+    def ordered_map_keys(self, property):
+        self._check()
+        return self._raw.ordered_map_keys(property)
+
     def reference(self, target_uuid):
         self._check()
         return _ReadView(self._context, self._raw.reference(target_uuid), self._target)
@@ -761,6 +765,10 @@ class _TargetView(_ReadView):
     def remove(self, property, key=None):
         self._check()
         self._raw.remove(property, key)
+
+    def set_map_replacement_member(self, property, value, key):
+        self._check()
+        self._raw.set_map_replacement_member(property, value, key)
 
 
 def migration_view(record) -> MigrationOld | MigrationNew:
@@ -815,13 +823,12 @@ class _RecordState:
             if prop.shape.endswith("list"):
                 return _TargetList(self, prop)
             return _TargetMap(self, prop)
-        keys = self.view.keys(name)
         if prop.shape.endswith("list"):
             return tuple(
-                self._decode(self.view.get(name, key)) for key in _list_keys(keys)
+                self._decode(self.view.get(name, key)) for key in _list_keys(self.view.keys(name))
             )
         return KeyMap(
-            ((key, self._decode(self.view.get(name, key))) for key in keys),
+            ((key, self._decode(self.view.get(name, key))) for key in self.view.ordered_map_keys(name)),
             writable=False,
         )
 
@@ -843,7 +850,10 @@ class _RecordState:
                 if key not in assignments:
                     self._write(prop, key, _REMOVE)
         for key, encoded in assignments.items():
-            self._write(prop, key, encoded)
+            if prop.shape.endswith("map"):
+                self.view.set_map_replacement_member(name, encoded, key)
+            else:
+                self._write(prop, key, encoded)
 
 
 class _TargetMap(MutableMapping):
@@ -851,10 +861,10 @@ class _TargetMap(MutableMapping):
         self._state, self._prop = state, prop
 
     def __iter__(self):
-        return iter(self._state.view.keys(self._prop.storage_name))
+        return iter(self._state.view.ordered_map_keys(self._prop.storage_name))
 
     def __len__(self):
-        return len(self._state.view.keys(self._prop.storage_name))
+        return len(self._state.view.ordered_map_keys(self._prop.storage_name))
 
     def __getitem__(self, key):
         key = KeyMap._key(key)

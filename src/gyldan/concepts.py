@@ -10,6 +10,7 @@ from gyldan_core import (
     ROOT_PROPERTY_CONCEPT_ID,
     NotAcceptable,
     NotThere,
+    QueryKey,
 )
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
@@ -19,6 +20,7 @@ from .generation import _identifier
 
 _DECLARATION = "__gyldan_declaration__"
 _SCALARS = {str: T.STRING, int: T.BIGINT, float: T.NUMBER, bool: T.BOOLEAN}
+_ENTRY_TYPE_FIELDS = {"list": "element_type", "map": "value_type"}
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,25 @@ def _property_definition(field, annotation, options, declaration, name):
                 argument for argument in arguments if argument is not type(None)
             )
 
+    shape = ""
+    origin = get_origin(annotation)
+    if origin is list:
+        arguments = get_args(annotation)
+        if len(arguments) != 1:
+            raise NotAcceptable("unsupported_annotation", field)
+        shape = "list"
+        annotation = arguments[0]
+    elif origin is dict:
+        arguments = get_args(annotation)
+        if len(arguments) != 2:
+            raise NotAcceptable("unsupported_annotation", field)
+        key, annotation = arguments
+        if key is not QueryKey:
+            raise NotAcceptable(
+                "unsupported_annotation", f"{field}: use QueryKey for map keys"
+            )
+        shape = "map"
+
     target = ""
     if is_declaration(annotation):
         kind = T.CONCEPT_INSTANCE
@@ -105,6 +126,7 @@ def _property_definition(field, annotation, options, declaration, name):
         name=field,
         property_type=kind.value,
         required=options.required,
+        shape=shape,
         target_concept=target,
         validator=validator,
     )
@@ -162,11 +184,17 @@ def _field_changes(definition, own, references):
             changes.append(_FieldChange(field, None, True, bool(field.validator)))
             continue
         shape = current.get_property_or("shape")
-        if shape is not None and shape.value not in {"scalar", "reference"}:
+        previous_shape = None if shape is None else shape.value
+        compatible_shapes = {field.shape} if field.shape else {None, "scalar", "reference"}
+        if previous_shape not in compatible_shapes:
             raise NotAcceptable("declaration_shape_mismatch", field.name)
         target = current.get_property_or("target_concept")
         previous_target = None if target is None else target.value
         previous_type = current.get_property("property_type").value
+        if field.shape and previous_type == T.UNKNOWN.value:
+            entry_type = current.get_property_or(_ENTRY_TYPE_FIELDS[field.shape])
+            if entry_type is not None:
+                previous_type = entry_type.value
         check_values = (
             previous_type != field.property_type
             or previous_target != references.get(field.target_concept)
@@ -225,15 +253,18 @@ def _attach_property(handle, concept_record, change, metadata_names, references)
         values["name", None] = V(field.name, T.STRING)
         values["required", None] = V(field.required, T.BOOLEAN)
 
-    values["property_type", None] = V(field.property_type, T.STRING)
     if change.check_values:
+        values["property_type", None] = V(field.property_type, T.STRING)
         if field.target_concept:
             values["target_concept", None] = V(
                 references[field.target_concept], T.CONCEPT_INSTANCE
             )
         else:
             values.pop(("target_concept", None), None)
-        if ("shape", None) in values:
+        if field.shape:
+            values["shape", None] = V(field.shape, T.STRING)
+            values.pop((_ENTRY_TYPE_FIELDS[field.shape], None), None)
+        elif ("shape", None) in values:
             values["shape", None] = V(
                 "reference" if field.target_concept else "scalar", T.STRING
             )

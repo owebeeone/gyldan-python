@@ -4,7 +4,7 @@ The backend is Test Py and queries forward the shared typed AST.
 
 import unittest
 
-from gyldan import ObjectHandle, instance_id, query
+from gyldan import KeyMap, ObjectHandle, QueryKey, instance_id, query
 from gyldan_core import HandleEnum
 from gyldan_testing import MemoryStorage
 
@@ -168,6 +168,26 @@ class QueryTest(LibraryCase):
         self.assertEqual(self.titles(q.where(q.tags.missing())), ["-"])
         self.assertEqual(self.titles(q.where(q.ratings["amy"] >= 4)), ["Dune"])
         self.assertEqual(self.titles(q.where(q.ratings.has_key("amy"))), ["Dune"])
+
+    def test_map_order_survives_flush_preserving_tags_and_terminal_moves(self):
+        keys = tuple(map(QueryKey, ("z", True, 1, 1.0, "a")))
+        with self.handle.transaction():
+            self.dune.ratings = KeyMap(zip(keys, range(len(keys))))
+        identity = instance_id(self.dune)
+        previous = self.handle.get_version()
+        raw = self.backend.reading(identity, "ratings", entries=True)
+        ordered = self.backend.reading(identity, "ratings", entries=True, entry_order="insertion", cached=raw)
+        self.assertEqual(tuple(key for key, _ in raw.entries), tuple(sorted(keys)))
+        self.assertEqual(tuple(key for key, _ in ordered.entries), keys)
+        with self.handle.transaction() as attempt:
+            item = self.dune.ratings[keys[-1]]
+            del self.dune.ratings[keys[-1]]
+            self.dune.ratings[keys[-1]] = item
+            attempt._flush()
+            retained = self.backend.snapshot()
+        self.assertNotEqual(self.handle.get_version(), previous)
+        self.assertEqual(tuple(self.dune.ratings), keys)
+        self.assertEqual(tuple(ObjectHandle(retained).get(identity).ratings), keys)
 
     def test_references(self):
         q = self.q

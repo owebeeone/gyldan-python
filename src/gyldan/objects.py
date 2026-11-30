@@ -436,6 +436,7 @@ class _State:
         self.working = {}
         self.initial = {}
         self.staged = {}
+        self.map_deletions = {}
         self.invalid = False
         self.collections = {}
 
@@ -485,7 +486,7 @@ class _State:
             facts = class_facts(cls)
             new_fields = {prop.storage_name: prop for prop in facts.properties.values()}
             discarded = []
-            unflushed = {name for name, _, _ in self.changes()}
+            unflushed = {name for name, _, _, _ in self.changes()}
             for name in self.working:
                 prior = old_fields[name]
                 updated = new_fields.get(name)
@@ -507,6 +508,7 @@ class _State:
                 self.working.pop(name)
                 self.initial.pop(name)
                 self.staged.pop(name)
+                self.map_deletions.pop(name, None)
         self.schema_view = metadata.class_schema_view
         self._effective_migration = metadata.migration_aware
         self.migration_aware |= metadata.migration_aware
@@ -525,6 +527,7 @@ class _State:
     def _reading(self, prop):
         if self.invalid:
             raise NotThere("rolled_back_instance")
+        order = {"entry_order": "insertion"} if prop.shape.endswith("map") else {}
         return self.owner._read_from_provider(
             self.owner._backend.reading,
             self.identity,
@@ -532,6 +535,7 @@ class _State:
             cached=self.cache.get(prop.storage_name),
             entries=prop.shape in _MANY,
             committed=self.committed,
+            **order,
         )
 
     def _reference(self, metadata, *, committed):
@@ -688,7 +692,10 @@ class _State:
         try:
             reading = self._reading(prop)
         except (NotAcceptable, NotThere) as error:
-            if error.reason not in {"undefined_property", "unknown_property"}:
+            unavailable = {"undefined_property", "unknown_property"}
+            if prop.shape.endswith("map"):
+                unavailable.update(("not_map_property", "wrong_value_kind"))
+            if error.reason not in unavailable:
                 raise
             selected, _ = self._describe_attribute(obj, attribute, prop)
             if selected == prop:
@@ -745,6 +752,10 @@ class _State:
             self.initial[name] = baseline
             self.staged[name] = dict(baseline)
         self.owner._transaction.participants[id(self)] = self
+
+    def map_entry_deleted(self, name, key):
+        if key in self.staged[name]:
+            self.map_deletions.setdefault(name, set()).add(key)
 
     def set_attribute(self, obj, attribute, value):
         reject_migration_reentry()
@@ -804,27 +815,46 @@ class _State:
             if name == "default":
                 desired_default = values
             previous = self.staged[name]
+            if prop.shape.endswith("map"):
+                result.extend(self._map_changes(name, previous, values))
+                continue
             for key in dict.fromkeys((*previous, *values)):
                 old, new = previous.get(key, _REMOVE), values.get(key, _REMOVE)
                 if old is new or old == new:
                     continue
-                result.append((name, key, new))
+                result.append((name, key, new, False))
 
-        if desired_default and any(name == "property_type" for name, _, _ in result):
+        if desired_default and any(name == "property_type" for name, _, _, _ in result):
             key = QueryKey(None)
             old = self.staged["default"].get(key, _REMOVE)
             new = desired_default.get(key, _REMOVE)
             if old is not _REMOVE and new is not _REMOVE:
                 # A type revision must go between removing and restoring the default.
-                result.append(("default", key, _REMOVE))
+                result.append(("default", key, _REMOVE, False))
                 if old == new:
-                    result.append(("default", key, new))
+                    result.append(("default", key, new, False))
         return result
+
+    def _map_changes(self, name, previous, values):
+        yield from ((name, key, _REMOVE, False) for key in previous if key not in values)
+        positions = {key: index for index, key in enumerate(previous)}
+        reinserted = self.map_deletions.get(name, ())
+        last = -1
+        moving = False
+        for key, value in values.items():
+            position = positions.get(key, -1)
+            moving |= position <= last or key in reinserted
+            if moving:
+                yield name, key, value, position >= 0
+            elif previous[key] != value:
+                yield name, key, value, False
+            last = position
 
     def clear(self):
         self.working.clear()
         self.initial.clear()
         self.staged.clear()
+        self.map_deletions.clear()
         self.cache.clear()
 
 
@@ -844,6 +874,7 @@ class _CurrentState(_State):
         self.working = {}
         self.initial = {}
         self.staged = {}
+        self.map_deletions = {}
 
     @property
     def invalid(self):
@@ -920,13 +951,13 @@ class Transaction:
 
     def _apply_changes(self):
         operations = [
-            (state, name, key, value)
+            (state, name, key, value, move)
             for state in self.participants.values()
-            for name, key, value in state.changes()
+            for name, key, value, move in state.changes()
         ]
 
         def priority(item):
-            _, name, _, value = item
+            _, name, _, value, _ = item
             if name == "default" and value is _REMOVE:
                 return 0
             if name == "property_type":
@@ -937,7 +968,7 @@ class Transaction:
 
         # A later edit may be refused. Record each successful provider mutation
         # so a retry or reversion starts from the edits the provider has accepted.
-        for state, name, key, value in sorted(operations, key=priority):
+        for state, name, key, value, move in sorted(operations, key=priority):
             instance = self.owner._backend.get_instance(state.identity)
             if value is _REMOVE:
                 if key.value is None:
@@ -946,8 +977,14 @@ class Transaction:
                     instance.remove_keyed_property(name, key)
                 state.staged[name].pop(key, None)
             else:
-                instance.set_keyed_property(name, key, value)
+                if move:
+                    instance.move_map_entry_to_end(name, key, value)
+                    state.staged[name].pop(key, None)
+                else:
+                    instance.set_keyed_property(name, key, value)
                 state.staged[name][key] = value
+            if name in state.map_deletions:
+                state.map_deletions[name].discard(key)
 
     def __exit__(self, exc_type, exc, traceback):
         reject_migration_reentry()

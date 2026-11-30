@@ -54,6 +54,9 @@ class Raw:
         return self.values.get((name, QueryKey(key)))
 
     def keys(self, name):
+        return tuple(sorted(self.ordered_map_keys(name)))
+
+    def ordered_map_keys(self, name):
         return tuple(key for property_name, key in self.values if property_name == name)
 
     def reference(self, target):
@@ -62,6 +65,10 @@ class Raw:
     def set(self, name, value, key=None):
         self.writes.append((name, QueryKey(key), value))
         self.values[name, QueryKey(key)] = value
+
+    def set_map_replacement_member(self, name, value, key):
+        self.values.pop((name, QueryKey(key)), None)
+        self.set(name, value, key)
 
     def remove(self, name, key=None):
         self.writes.append((name, QueryKey(key), None))
