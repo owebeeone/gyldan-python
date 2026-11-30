@@ -126,8 +126,8 @@ class PropertyTerm:
         self._shape = shape if shape is not None else prop.shape
 
     def _order(self, descending, missing):
-        if self._key is not None or self._shape != "scalar":
-            raise TypeError("query order requires a keyless scalar property")
+        if self._key is not None or self._shape not in ("scalar", "list"):
+            raise TypeError("query order requires a whole scalar or list property")
         if self._property.property_type not in _ORDERED_TYPES:
             raise TypeError("query order requires a concretely ordered property type")
         if type(missing) is not str or missing not in ("first", "last"):

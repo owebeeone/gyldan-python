@@ -4,7 +4,7 @@ The backend is Test Py and queries forward the shared typed AST.
 
 import unittest
 
-from gyldan import KeyMap, ObjectHandle, QueryKey, instance_id, query
+from gyldan import KeyMap, ObjectHandle, QueryKey, concept, instance_id, query
 from gyldan_core import HandleEnum
 from gyldan_testing import MemoryStorage
 
@@ -76,6 +76,25 @@ class LibraryCase(unittest.TestCase):
 
 
 class QueryTest(LibraryCase):
+    def test_order_by_a_typed_list_uses_python_sequence_order(self):
+        @concept
+        class Section:
+            path: list[int]
+
+        with self.handle.transaction():
+            self.handle.define(Section)
+        paths = ([1, 10], [10], [1], [2], [1, 2], [1, 2**100])
+        with self.handle.transaction():
+            for path in paths:
+                self.handle.create("Section", path=path)
+            self.handle.create("Section", path=[])
+            self.handle.create("Section")
+        sections = query(self.handle.get_class("Section"))
+        self.assertEqual(
+            [list(section.path) for section in sections.order_by(sections.path.asc())],
+            [*sorted(paths), [], []],
+        )
+
     def test_order_replaces_terms_and_preserves_filter(self):
         q = self.q
         ordered = q.order_by(q.pages.desc(), q.title.asc())
@@ -91,7 +110,7 @@ class QueryTest(LibraryCase):
 
     def test_order_refuses_incompatible_terms(self):
         q = self.q
-        for term in (q.tags, q.ratings["amy"], q.author):
+        for term in (q.tags[0], q.ratings, q.ratings["amy"], q.author, q.editors):
             with self.assertRaises(TypeError):
                 term.asc()
         with self.assertRaises(ValueError):

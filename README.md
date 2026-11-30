@@ -43,6 +43,13 @@ An existing field must retain its list, map or single-value shape when
 reconciled. Set `required=True` when declaring a new field. Create data objects
 through the handle after committing the schema.
 
+Use `order_by(q.path.asc())` or `order_by(q.path.desc())` to order results by
+a list of numbers, big integers, strings or booleans. Lists compare element
+by element in index order, with a shorter equal prefix first in ascending
+order. For example, `[1, 2]` precedes `[1, 10]`. A list with no entries or
+with a NaN value uses the sort term's missing-value placement. Multiple sort
+terms are applied in the given order, with the instance ID breaking final ties.
+
 The distribution supplies the pure object layer. The `gyldan-shared-py` plugin
 supplies native Core handles, file-backed catalogs and logging controls.
 See the implementation notes for provider boundaries, tagged map keys,
