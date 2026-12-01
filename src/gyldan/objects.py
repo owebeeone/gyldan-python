@@ -141,11 +141,27 @@ def _encode_field(prop, value, encode_scalar):
 
 
 class _ClassSpace:
-    def __init__(self, scope):
+    def __init__(self, scope, owns_immutable_schema=None):
         self._scope = scope
         self._classes = {}
+        self._owns_immutable_schema = owns_immutable_schema
+        self._schema_class = None
+
+    def _cached_class(self, identity, graph):
+        entry = self._schema_class
+        if entry is not None and entry[0] is graph and entry[1] == identity:
+            return entry[2]
+        return None
 
     def _class_from_graph(self, identity, graph):
+        cls = self._cached_class(identity, graph)
+        if cls is None:
+            cls = self._resolve_class(identity, graph)
+            if self._owns_immutable_schema is not None and self._owns_immutable_schema(graph):
+                self._schema_class = graph, identity, cls
+        return cls
+
+    def _resolve_class(self, identity, graph):
         if identity not in graph:
             raise NotAllowed("uncommitted_concept")
         descriptor = graph[identity]
@@ -174,7 +190,9 @@ class _ClassSpace:
 class ObjectHandle(_ClassSpace):
     def __init__(self, handle):
         self._backend = handle
-        super().__init__(handle.database_identity())
+        super().__init__(
+            handle.database_identity(), getattr(handle, "_owns_immutable_schema", None)
+        )
         self._fixed = handle.is_fixed()
         self._instances = {}
         self._live_instances = {}
@@ -459,7 +477,13 @@ class _State:
         if metadata.concept_id != self.facts.concept_id:
             raise SchemaChanged("schema_changed")
         graph = metadata.descriptors
-        if _hierarchy_key(metadata.concept_id, graph) == self.facts.signature:
+        cached = self.owner._cached_class(metadata.concept_id, graph)
+        key = (
+            class_facts(cached).signature
+            if cached is not None
+            else _hierarchy_key(metadata.concept_id, graph)
+        )
+        if key == self.facts.signature:
             return type(obj)
         canonical = (
             self.committed or self.owner._live_instances.get(self.identity) is obj

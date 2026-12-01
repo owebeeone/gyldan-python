@@ -1,7 +1,9 @@
 import ast
 import importlib.util
 import struct
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +12,19 @@ from gyldan.generation import _FACTORIES, generate_source, property_facts
 from gyldan_core import HandleEnum, NotAcceptable, NotAllowed
 from gyldan_core.query import Condition as CoreCondition
 from gyldan_testing import MemoryStorage
+
+
+def test_reference_provider_reanalyzes_a_reused_mapping_proxy(world):
+    _, root, owner, _, dune, _, _, _, _ = world
+    identity = instance_id(dune)
+    original = root.describe_instance(identity)
+    backing = dict(original.descriptors)
+    capture = replace(original, descriptors=MappingProxyType(backing))
+    with patch.object(root, "describe_instance", return_value=capture):
+        assert owner.get(identity) is dune
+        desc = backing[capture.concept_id]
+        backing[capture.concept_id] = replace(desc, python_name="RenamedBook")
+        assert type(owner.get(identity)).__name__ == "RenamedBook"
 
 
 def test_query_and_cold_derived_results_do_not_identify_or_fetch_schema(world):
