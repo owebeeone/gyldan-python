@@ -12,6 +12,7 @@ from functools import lru_cache
 
 from gyldan_core import (
     ROOT_CONCEPT_ID,
+    ROOT_PROPERTY_CONCEPT_ID,
     NotAcceptable,
     NotAllowed,
     NotThere,
@@ -312,7 +313,7 @@ class ObjectHandle(_ClassSpace):
             raise NotAllowed("no_transaction")
         transaction._finish(commit=False)
 
-    def _wrap(self, metadata, *, captured=False):
+    def _wrap(self, metadata, *, captured=False, cls=None):
         if not metadata.class_available:
             raise NotAllowed("uncommitted_concept")
         found = self._live_instances.get(metadata.instance_id)
@@ -322,7 +323,8 @@ class ObjectHandle(_ClassSpace):
             if not captured:
                 found._state.accept_schema(found, metadata)
             return found
-        cls = self._class_from_graph(metadata.concept_id, metadata.descriptors)
+        if cls is None:
+            cls = self._class_from_graph(metadata.concept_id, metadata.descriptors)
         key = metadata.instance_id, class_facts(cls).signature
         if key not in self._instances:
             obj = cls(_State(self, class_facts(cls), metadata))
@@ -416,8 +418,17 @@ class ObjectHandle(_ClassSpace):
         return transaction
 
     def create(self, concept, **properties):
-        self._writable()
+        transaction = self._writable()
         identity = self._concept(concept)
+        if (
+            identity not in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
+            and transaction.origin is TransactionOrigin.EXPLICIT_USER
+            and all(type(value) in (str, int, float, bool, type(None))
+                    for value in properties.values())
+        ):
+            result = self._try_typed_create(transaction, identity, properties)
+            if result is not None:
+                return result
         cls = self._class_from_graph(identity, self._backend.schema(identity))
         facts = class_facts(cls)
         if any(name not in facts.properties for name in properties):
@@ -425,6 +436,11 @@ class ObjectHandle(_ClassSpace):
         name = properties.get("name", "") if identity == ROOT_CONCEPT_ID else ""
         if identity == ROOT_CONCEPT_ID and (type(name) is not str or not name):
             raise NotAcceptable("invalid_concept_name")
+        return self._build_instance(
+            identity, name, self._encode_initial(facts, properties),
+        )
+
+    def _encode_initial(self, facts, properties):
         # Validate all values before asking the provider for one atomic builder.
         encoded = []
         for attribute, value in properties.items():
@@ -435,7 +451,55 @@ class ObjectHandle(_ClassSpace):
                 for key, payload in values.items()
                 if payload is not _REMOVE
             )
-        return self._build_instance(identity, name, encoded)
+        return encoded
+
+    def _try_typed_create(self, transaction, identity, properties):
+        info = transaction._info
+        retained = transaction._typed_create
+        if retained is None:
+            if info.logical_revision != 0:
+                return None
+            prepare = getattr(self._backend, "_prepare_typed_create", None)
+            if prepare is None or (plan := prepare(identity, info.attempt)) is None:
+                return None
+            cls = self._class_from_graph(identity, plan.descriptors)
+            transaction._typed_create = self._backend, identity, plan, cls
+        else:
+            backend, concept_id, plan, cls = retained
+            if self._backend is not backend or identity != concept_id:
+                return None
+        facts = class_facts(cls)
+        if any(name not in facts.properties for name in properties):
+            return None
+        try:
+            encoded = self._encode_initial(facts, properties)
+        except NotAcceptable:
+            # Resolve the ordinary schema before exposing any validation error.
+            return None
+        try:
+            created = plan.stage(info.logical_revision, encoded)
+        except StagingIOError as error:
+            transaction._staging_failed(error)
+            raise
+        if created is None:
+            transaction._typed_create = None
+            return None
+
+        # Once native creation succeeds, a missing or overtaken receipt still
+        # names the record to finish. Only the pre-create miss can start over.
+        identity, metadata = created
+        if metadata is not None:
+            active = self._sync_transaction()
+            receipt = metadata.query_view
+            if (
+                active is transaction and active.attempt == receipt.transaction_uuid
+                and active._info.base == receipt.version
+                and active._info.logical_revision == receipt.revision
+                and not active._info.rollback_only
+            ):
+                return self._finish_created(identity, metadata=metadata, cls=cls)
+        transaction._typed_create = None
+        return self._finish_created(identity)
 
     def _build_instance(self, identity, name, encoded):
         definition = self._backend.get_instance(identity)
@@ -447,7 +511,10 @@ class ObjectHandle(_ClassSpace):
         except StagingIOError as error:
             self._transaction._staging_failed(error)
             raise
-        result = self.get(created)
+        return self._finish_created(created)
+
+    def _finish_created(self, created, *, metadata=None, cls=None):
+        result = self.get(created) if metadata is None else self._wrap(metadata, cls=cls)
         self._transaction.created.append(result)
         return result
 
@@ -1051,6 +1118,7 @@ class Transaction:
         self._rollback_only = None
         self._info = None
         self._adopted = None
+        self._typed_create = None
 
     @property
     def attempt(self):
@@ -1083,6 +1151,7 @@ class Transaction:
         if active is None:
             self.participants.clear()
             self.created.clear()
+            self._typed_create = None
         try:
             self.owner._backend.start_transaction()
         except StagingIOError as error:
@@ -1200,6 +1269,7 @@ class Transaction:
     def _staging_failed(self, error):
         if self.failure is None:
             self.failure = error
+            self._typed_create = None
             # Include cold/non-participating objects: their cached readings may
             # refer to an earlier query flush from this same transaction.
             for obj in self.owner._instances.values():
@@ -1223,6 +1293,7 @@ class Transaction:
         raise self.failure
 
     def _clear(self):
+        self._typed_create = None
         for state in self.participants.values():
             state.clear()
 
