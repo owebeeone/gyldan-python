@@ -432,7 +432,9 @@ class Query:
                 backend.find, self.__facts.concept_id, self.__tree,
                 _fixed_read_backend=backend,
             )
-        cursor = iter(found)
+        proof = handle._fixed_read_proof() if handle._fixed else None
+        fixed_rows = getattr(found, "_iter_fixed", None) if proof is not None else None
+        cursor = iter(found) if fixed_rows is None else fixed_rows(proof)
 
         def wrap_results():
             while (

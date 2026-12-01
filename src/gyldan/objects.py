@@ -227,6 +227,7 @@ class ObjectHandle(_ClassSpace):
         self._fixed = handle.is_fixed()
         self._instances = {}
         self._live_instances = {}
+        self._fixed_point_instances = {}
         self._migration_runner = None
         self._transaction = None
         self._stale = False
@@ -331,13 +332,31 @@ class ObjectHandle(_ClassSpace):
         return obj
 
     def get(self, identity):
+        proof = (
+            self._fixed_read_proof() if self._fixed and type(identity) is str else None
+        )
+        if proof is not None:
+            found = self._fixed_point_instances.get(identity)
+            if found is not None:
+                proof.check_open()
+                return found
         backend = self._backend
         metadata = self._read_from_provider(
             backend.describe_instance, identity, _fixed_read_backend=backend
         )
         if metadata.migration_aware:
             self._read_from_provider(self._backend.get_instance, identity)
-        return self._wrap(metadata)
+        found = self._wrap(metadata)
+        # Only a successful point lookup can certify this key. The wrapper
+        # registry also includes instances first observed by queries or links.
+        if (
+            proof is not None
+            and identity == metadata.instance_id
+            and not metadata.migration_aware
+            and not found._state.migration_aware
+        ):
+            self._fixed_point_instances[identity] = found
+        return found
 
     def _read_from_provider(self, operation, *args, _fixed_read_backend=None, **kwargs):
         try:
