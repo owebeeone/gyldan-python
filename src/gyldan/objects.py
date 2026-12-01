@@ -6,6 +6,8 @@ Provider internals and native imports stay outside this module.
 
 import weakref
 from collections.abc import Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 
 from gyldan_core import (
@@ -35,6 +37,35 @@ from .keys import KeyMap
 _REMOVE = object()
 _MANY = {"list", "map", "reference_list", "reference_map"}
 _OBJECT_INTERNAL = {"_state", "_current"}
+_FIXED_READ_ENTRY = ContextVar("gyldan_fixed_read_entry", default=None)
+_FIXED_READ_CONTEXT = ContextVar("gyldan_fixed_read_context")
+
+
+def _reset_read_context(variable, token):
+    try:
+        variable.reset(token)
+    except (ValueError, RuntimeError):
+        # A copied context cannot reset a token from its source. Another thread
+        # running the copy can also see a token its source has just consumed.
+        return False
+    return True
+
+
+class _FixedReadEntry:
+    __slots__ = ("admission", "anchor")
+
+    def __init__(self):
+        self.admission = None
+        self.anchor = None
+
+    def in_entering_context(self):
+        # Leave the current entry in place during validation so any reentrant
+        # read still sees the inner scope.
+        anchor = self.anchor
+        if anchor is None or not _reset_read_context(_FIXED_READ_CONTEXT, anchor):
+            return False
+        self.anchor = _FIXED_READ_CONTEXT.set(None)
+        return True
 
 
 @lru_cache(maxsize=128)
@@ -203,6 +234,48 @@ class ObjectHandle(_ClassSpace):
     def get_version(self):
         return self._backend.get_version()
 
+    @contextmanager
+    def _fixed_read_scope(self):
+        """Yield whether ordinary reads can reuse data on this fixed view."""
+        entry = _FixedReadEntry()
+        outer = _FIXED_READ_ENTRY.set(entry)
+        try:
+            if (
+                self._fixed
+                and not self._stale
+                and self._transaction is None
+                and not in_migration_callback()
+            ):
+                backend = self._backend
+                begin = getattr(backend, "_begin_fixed_read_scope", None)
+                if begin is not None and (proof := begin()) is not None:
+                    entry.anchor = _FIXED_READ_CONTEXT.set(None)
+                    entry.admission = self, backend, proof
+            yield entry.admission is not None
+        finally:
+            # Copies share the entry. Retire it before restoring our context.
+            entry.admission = None
+            anchor, entry.anchor = entry.anchor, None
+            if anchor is not None:
+                _reset_read_context(_FIXED_READ_CONTEXT, anchor)
+            _reset_read_context(_FIXED_READ_ENTRY, outer)
+
+    def _fixed_read_proof(self):
+        entry = _FIXED_READ_ENTRY.get()
+        if entry is None or (admission := entry.admission) is None:
+            return None
+        owner, backend, proof = admission
+        if (
+            owner is not self
+            or in_migration_callback()
+            or not entry.in_entering_context()
+        ):
+            return None
+        if self._backend is not backend or self._stale or self._transaction is not None:
+            entry.admission = None
+            return None
+        return proof
+
     def _sync_transaction(self):
         active = self._transaction
         if self._stale or (active is not None and active.failure is not None):
@@ -258,12 +331,15 @@ class ObjectHandle(_ClassSpace):
         return obj
 
     def get(self, identity):
-        metadata = self._read_from_provider(self._backend.describe_instance, identity)
+        backend = self._backend
+        metadata = self._read_from_provider(
+            backend.describe_instance, identity, _fixed_read_backend=backend
+        )
         if metadata.migration_aware:
             self._read_from_provider(self._backend.get_instance, identity)
         return self._wrap(metadata)
 
-    def _read_from_provider(self, operation, *args, **kwargs):
+    def _read_from_provider(self, operation, *args, _fixed_read_backend=None, **kwargs):
         try:
             result = operation(*args, **kwargs)
         except StagingIOError as error:
@@ -271,7 +347,15 @@ class ObjectHandle(_ClassSpace):
             if transaction is not None:
                 transaction._staging_failed(error)
             raise
-        self._sync_transaction()
+        proof = (
+            self._fixed_read_proof()
+            if self._fixed and _fixed_read_backend is self._backend
+            else None
+        )
+        if proof is None:
+            self._sync_transaction()
+        else:
+            proof.check_open()
         return result
 
     def get_concept(self, name):
@@ -451,6 +535,7 @@ class _State:
         self.bindings = self._bindings(metadata)
         self.schema_view = metadata.class_schema_view
         self.cache = {}
+        self._fixed_readings = None
         self.working = {}
         self.initial = {}
         self.staged = {}
@@ -528,6 +613,7 @@ class _State:
             object.__setattr__(obj, "__class__", cls)
             self.facts, self.bindings = facts, bindings
             self.cache.clear()
+            self._fixed_readings = None
             for name in discarded:
                 self.working.pop(name)
                 self.initial.pop(name)
@@ -551,12 +637,35 @@ class _State:
     def _reading(self, prop):
         if self.invalid:
             raise NotThere("rolled_back_instance")
+        owner, name = self.owner, prop.storage_name
+        cached = self.cache.get(name)
+        if (
+            cached is not None
+            and owner._fixed
+            and prop.shape == "scalar"
+            and not self.committed
+        ):
+            retained = self._fixed_readings
+            if retained is None or retained.get(name) is not cached:
+                # An ordinary native token match could return the supplied
+                # reading. Submit only hints previously retained by this state.
+                cached = None
+            elif (
+                _FIXED_READ_ENTRY.get() is not None
+                and not self.migration_aware
+                and not self.working
+            ):
+                proof = owner._fixed_read_proof()
+                if proof is not None:
+                    reading = proof.cached_reading(cached, self.identity, name)
+                    if reading is not None:
+                        return reading
         order = {"entry_order": "insertion"} if prop.shape.endswith("map") else {}
-        return self.owner._read_from_provider(
-            self.owner._backend.reading,
+        return owner._read_from_provider(
+            owner._backend.reading,
             self.identity,
-            prop.storage_name,
-            cached=self.cache.get(prop.storage_name),
+            name,
+            cached=cached,
             entries=prop.shape in _MANY,
             committed=self.committed,
             **order,
@@ -739,11 +848,16 @@ class _State:
         self.accept_schema(obj, reading.metadata)
         if selected is None:
             raise AttributeError(attribute)
-        self.cache[selected.storage_name] = reading
+        name = selected.storage_name
+        self.cache[name] = reading
+        if self.owner._fixed and selected.shape == "scalar" and not self.committed:
+            if self._fixed_readings is None:
+                self._fixed_readings = {}
+            self._fixed_readings[name] = reading
         value = self._decode(reading, selected, self.committed)
         if not in_migration_callback() and self._mutable() and selected.shape in _MANY:
-            self._touch(selected.storage_name, selected, reading)
-            self.working[selected.storage_name] = value
+            self._touch(name, selected, reading)
+            self.working[name] = value
         return selected, value
 
     def read_attribute(self, obj, attribute):
@@ -880,6 +994,7 @@ class _State:
         self.staged.clear()
         self.map_deletions.clear()
         self.cache.clear()
+        self._fixed_readings = None
 
 
 class _CurrentState(_State):
@@ -895,6 +1010,7 @@ class _CurrentState(_State):
         self._effective_migration = state._effective_migration
         self.schema_view = state.schema_view
         self.cache = {}
+        self._fixed_readings = None
         self.working = {}
         self.initial = {}
         self.staged = {}

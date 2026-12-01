@@ -415,24 +415,31 @@ class Query:
         transaction = handle._sync_transaction()
         if transaction is not None and (transaction.participants or transaction.failure):
             transaction._flush()
+        backend = handle._backend
         if self.__order:
             found = handle._read_from_provider(
-                handle._backend.find, self.__facts.concept_id,
+                backend.find, self.__facts.concept_id,
                 self.__tree if self.__tree is not None else CoreCondition.all_of(),
                 order=self.__order,
+                _fixed_read_backend=backend,
             )
         elif self.__tree is None:
             found = handle._read_from_provider(
-                handle._backend.instances_of, self.__facts.concept_id
+                backend.instances_of, self.__facts.concept_id, _fixed_read_backend=backend
             )
         else:
             found = handle._read_from_provider(
-                handle._backend.find, self.__facts.concept_id, self.__tree
+                backend.find, self.__facts.concept_id, self.__tree,
+                _fixed_read_backend=backend,
             )
         cursor = iter(found)
 
         def wrap_results():
-            while (instance := handle._read_from_provider(next, cursor, None)) is not None:
+            while (
+                instance := handle._read_from_provider(
+                    next, cursor, None, _fixed_read_backend=backend
+                )
+            ) is not None:
                 yield handle._wrap(found.metadata(instance), captured=True)
 
         return wrap_results()
