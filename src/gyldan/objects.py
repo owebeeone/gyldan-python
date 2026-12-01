@@ -172,6 +172,11 @@ def _encode_field(prop, value, encode_scalar):
     return result
 
 
+def _is_builtin_scalar(value):
+    kind = type(value)
+    return kind is str or kind is int or kind is float or kind is bool or value is None
+
+
 class _ClassSpace:
     def __init__(self, scope, owns_immutable_schema=None):
         self._scope = scope
@@ -423,8 +428,7 @@ class ObjectHandle(_ClassSpace):
         if (
             identity not in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID)
             and transaction.origin is TransactionOrigin.EXPLICIT_USER
-            and all(type(value) in (str, int, float, bool, type(None))
-                    for value in properties.values())
+            and all(_is_builtin_scalar(value) for value in properties.values())
         ):
             result = self._try_typed_create(transaction, identity, properties)
             if result is not None:
