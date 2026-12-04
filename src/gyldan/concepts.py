@@ -19,7 +19,7 @@ from ._concept_definitions import ConceptDefinition, PropertyDefinition
 from .generation import _identifier
 
 _DECLARATION = "__gyldan_declaration__"
-_SCALARS = {str: T.STRING, int: T.BIGINT, float: T.NUMBER, bool: T.BOOLEAN}
+_SCALARS = {str: T.STRING, bytes: T.BYTES, int: T.BIGINT, float: T.NUMBER, bool: T.BOOLEAN}
 _ENTRY_TYPE_FIELDS = {"list": "element_type", "map": "value_type"}
 
 

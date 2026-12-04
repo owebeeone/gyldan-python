@@ -351,13 +351,16 @@ def test_declaration_aliases_public_names_and_float_bits():
     class Record:
         current: int
         instance_id: str
+        payload: bytes
 
     with h.transaction():
         h.define(Record)
     with h.transaction():
-        obj = h.create("Record", current=1 << 300, instance_id="ordinary data")
+        obj = h.create("Record", current=1 << 300, instance_id="ordinary data", payload=b"\xff")
     assert obj.current == 1 << 300 and obj.instance_id == "ordinary data"
+    assert obj.payload == b"\xff"
     assert {name for name in dir(type(obj)) if not name.startswith("_")} == {
         "current",
         "instance_id",
+        "payload",
     }

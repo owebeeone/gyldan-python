@@ -43,8 +43,14 @@ An existing field must retain its list, map or single-value shape when
 reconciled. Set `required=True` when declaring a new field. Create data objects
 through the handle after committing the schema.
 
+Use `payload: bytes`, `list[bytes]`, or `dict[QueryKey, bytes]` for immutable
+binary values. A scalar or selected entry supports substring queries such as
+`q.payload.contains(b"\x00\xff")`. A whole collection's `contains` searches
+for an entry equal to the supplied value. Byte order follows unsigned
+lexicographic comparison, with shorter equal prefixes first.
+
 Use `order_by(q.path.asc())` or `order_by(q.path.desc())` to order results by
-a list of numbers, big integers, strings or booleans. Lists compare element
+a list of numbers, big integers, strings, bytes or booleans. Lists compare element
 by element in index order, with a shorter equal prefix first in ascending
 order. For example, `[1, 2]` precedes `[1, 10]`. A list with no entries or
 with a NaN value uses the sort term's missing-value placement. Multiple sort

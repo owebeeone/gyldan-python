@@ -34,6 +34,7 @@ _COLLECTION_SHAPES = frozenset({"list", "map", "reference_list", "reference_map"
 _ORDERED_TYPES = frozenset(
     {
         PropertyType.STRING,
+        PropertyType.BYTES,
         PropertyType.NUMBER,
         PropertyType.BIGINT,
         PropertyType.BOOLEAN,
@@ -196,7 +197,11 @@ class PropertyTerm:
                 return PropertyValue(value, PropertyType.NUMBER)
             if isinstance(value, str):
                 return PropertyValue(value, PropertyType.STRING)
+            if type(value) is bytes:
+                return PropertyValue(value, PropertyType.BYTES)
         elif kind is PropertyType.STRING and isinstance(value, str):
+            return PropertyValue(value, kind)
+        elif kind is PropertyType.BYTES and type(value) is bytes:
             return PropertyValue(value, kind)
         elif (
             kind is PropertyType.NUMBER
@@ -311,14 +316,17 @@ class PropertyTerm:
         return ~self.exists()
 
     def contains(self, value):
-        """Some entry of the list or map equals the value."""
-        self._require(_COLLECTION_SHAPES, "contains")
-        if self._key is not None:
-            raise TypeError("contains applies to a list or map, not to one entry")
-        return self._leaf(
-            Look(self._property.storage_name, LookKind.ANY_ENTRY),
-            CoreTest.equals(self._value(value, self._entry_shape())),
-        )
+        """Match a text or bytes substring, or a whole list or map entry."""
+        if self._shape in _COLLECTION_SHAPES:
+            return self._leaf(
+                Look(self._property.storage_name, LookKind.ANY_ENTRY),
+                CoreTest.equals(self._value(value, self._entry_shape())),
+            )
+        self._require(_SCALAR_SHAPES, "contains")
+        needle = self._value(value)
+        if needle.property_type not in (PropertyType.STRING, PropertyType.BYTES):
+            raise TypeError(f"contains requires text or bytes for {self._describe()}")
+        return self._leaf(self._look(), CoreTest.substring(needle))
 
     def has_key(self, key):
         """The list or map has an entry under the key."""
@@ -347,7 +355,7 @@ class PropertyTerm:
 
     def __contains__(self, value):
         raise TypeError(
-            "use contains() on a list or map, and is_in() for a set of values"
+            "use contains() for substrings and collection members, and is_in() for a set of values"
         )
 
     def __and__(self, other):

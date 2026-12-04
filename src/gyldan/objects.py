@@ -31,7 +31,7 @@ from gyldan_core._property_validator import compile_property_validator, validato
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 
 from .collections import ListView, MapView
-from .concepts import apply_definition, definition_from_class, is_declaration
+from .concepts import _SCALARS, apply_definition, definition_from_class, is_declaration
 from .generation import ClassFacts, class_facts, factory, property_facts, signature
 from .keys import KeyMap
 
@@ -132,9 +132,8 @@ def _hierarchy_key(identity, graph, path=()):
 def _encode_nonreference(prop, value):
     kind = prop.property_type
     if kind is T.UNKNOWN:
-        kind = {str: T.STRING, bool: T.BOOLEAN, int: T.NUMBER, float: T.NUMBER}.get(
-            type(value)
-        )
+        kind = {str: T.STRING, bytes: T.BYTES, bool: T.BOOLEAN, int: T.NUMBER,
+                float: T.NUMBER}.get(type(value))
         if kind is None:
             raise NotAcceptable("invalid_value")
         if type(value) is int and not -(1 << 63) <= value < (1 << 63):
@@ -174,7 +173,9 @@ def _encode_field(prop, value, encode_scalar):
 
 def _is_builtin_scalar(value):
     kind = type(value)
-    return kind is str or kind is int or kind is float or kind is bool or value is None
+    return (
+        kind is str or kind is bytes or kind is int or kind is float or kind is bool or value is None
+    )
 
 
 class _ClassSpace:
@@ -601,9 +602,7 @@ class ObjectHandle(_ClassSpace):
         except NotThere:
             concept = self.create("concept", name=concept_name)
         for field, annotation in get_type_hints(declaration).items():
-            kind = {str: T.STRING, int: T.BIGINT, float: T.NUMBER, bool: T.BOOLEAN}.get(
-                annotation
-            )
+            kind = _SCALARS.get(annotation)
             if kind is None:
                 raise NotAcceptable("unsupported_annotation", field)
             if field not in concept.properties:

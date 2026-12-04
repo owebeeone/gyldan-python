@@ -76,6 +76,46 @@ class LibraryCase(unittest.TestCase):
 
 
 class QueryTest(LibraryCase):
+    def test_bytes_containment_depends_on_the_selected_shape(self):
+        @concept
+        class Artifact:
+            payload: bytes
+            parts: list[bytes]
+            attributes: dict[QueryKey, bytes]
+
+        with self.handle.transaction():
+            self.handle.define(Artifact)
+        with self.handle.transaction():
+            binary = self.handle.create(
+                "Artifact", payload=b"\x80\x00\xff", parts=[b"\x80\x00\xff"],
+                attributes={"raw": b"\x80\x00\xff"},
+            )
+            empty = self.handle.create("Artifact", payload=b"")
+            missing = self.handle.create("Artifact")
+        q = query(self.handle.get_class("Artifact"))
+        self.assertEqual(binary.payload, b"\x80\x00\xff")
+        self.assertEqual(list(binary.parts), [binary.payload])
+        self.assertEqual(binary.attributes["raw"], binary.payload)
+        self.assertEqual(list(q.where(q.payload.contains(b"\x00\xff"))), [binary])
+        self.assertEqual(list(q.where(q.payload.contains(b"")).order_by(q.payload.asc())), [
+            empty, binary,
+        ])
+        self.assertEqual(list(q.where(q.payload.missing())), [missing])
+        self.assertEqual(list(q.where(q.payload > b"\x7f")), [binary])
+        self.assertEqual(list(q.where(q.parts.contains(b"\xff"))), [])
+        self.assertEqual(list(q.where(q.parts.contains(binary.payload))), [binary])
+        self.assertEqual(list(q.where(q.parts[0].contains(b"\xff"))), [binary])
+        self.assertEqual(list(q.where(q.attributes.contains(b"\xff"))), [])
+        self.assertEqual(list(q.where(q.attributes["raw"].contains(b"\xff"))), [binary])
+        with self.assertRaises(TypeError):
+            q.payload.contains("text")
+
+    def test_text_substring_applies_to_scalar_and_selected_entry(self):
+        q = self.q
+        self.assertEqual(list(q.where(q.title.contains("un"))), [self.dune])
+        self.assertEqual(list(q.where(q.tags.contains("lass"))), [])
+        self.assertEqual(list(q.where(q.tags[1].contains("lass"))), [self.dune])
+
     def test_order_by_a_typed_list_uses_python_sequence_order(self):
         @concept
         class Section:
@@ -307,7 +347,7 @@ class RefusalTest(LibraryCase):
         q = self.q
         self.assertRefused(lambda: q.tags == "sf")
         self.assertRefused(lambda: q.tags < "x")
-        self.assertRefused(lambda: q.title.contains("D"))
+        self.assertRefused(lambda: q.title.contains(b"D"))
         self.assertRefused(lambda: q.title[0])
         self.assertRefused(lambda: q.author > self.frank)
         self.assertRefused(lambda: q.tags["first"])

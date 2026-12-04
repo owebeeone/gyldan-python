@@ -422,9 +422,9 @@ store reads, including definition reads.
 | Form | Allowed shape and lowering |
 | --- | --- |
 | `==`, `!=`, `is_in` | Single value/reference or selected entry; equals, its negation or one-of. |
-| `<`, `<=`, `>`, `>=`, `between` | Single/selected text, number, bigint or boolean; range, with inclusive `between` bounds and either bound optionally absent. No reference ranges. |
+| `<`, `<=`, `>`, `>=`, `between` | Single/selected text, bytes, number, bigint or boolean. The `between` bounds are inclusive and optionally absent. |
 | `exists`, `missing` | Any property or selected entry; existence or its negation. Many-entry existence means any entry. |
-| `contains` | List/map; any entry equals the supplied value. |
+| `contains` | Substring for a single or selected text or bytes value. For a whole list or map, any entry equals the supplied value. |
 | `has_key`, `term[key]` | List/map; validate its position/key, select that entry and test or compare it. |
 | `&`, `|`, `~` | Conditions only; all-of, any-of and negation. |
 

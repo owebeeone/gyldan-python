@@ -304,9 +304,9 @@ gyldan-python is gyldan for Python programs. It has two parts:
   term for each property of the class, named as the class names it.
 - **PY-37.** A condition is built from terms: with `==`, `!=`, `<`, `<=`, `>`
   and `>=`; with named tests for a range, one of several values, having a
-  value, and having none; and, for a property with many entries, with tests
-  that an entry has a given value or a given key, and with a term for one
-  entry by its key. Conditions combine with `&`, `|` and `~`.
+  value, having none, and containing a text or bytes substring. A property
+  with many entries supports entry equality, key presence and entry selection
+  by key. Conditions combine with `&`, `|` and `~`.
 - **PY-38.** Every mistake is raised while the condition is built, before
   anything is read: a property the class does not have; a value of the wrong
   type; a range on a reference; a condition from another class or another
@@ -569,7 +569,7 @@ gyldan-python is gyldan for Python programs. It has two parts:
   in a list or map, is refused by name no later than the end of the
   transaction, and nothing of that transaction is stored.
 - **PY-93.** An attribute whose property is of unknown type, with a single
-  value, takes text, a number or a boolean and stores each under its own
+  value, takes text, bytes, a number or a boolean and stores each under its own
   type; an integer that does not fit 64 bits is stored as a `bigint`. The
   default of a property definition is such an attribute, and a default whose
   type is not its property's is refused.
@@ -813,7 +813,7 @@ class PropertyTerm:
     def is_in(self, values) -> "Condition": ...
     def exists(self) -> "Condition": ...
     def missing(self) -> "Condition": ...
-    def contains(self, value) -> "Condition": ...             # some entry has this value
+    def contains(self, value) -> "Condition": ...             # substring or whole entry
     def has_key(self, key) -> "Condition": ...                # some entry has this key
     def __getitem__(self, key) -> "PropertyTerm": ...         # the entry with this key
 
@@ -827,11 +827,12 @@ What each applies to (PY-44, PY-45):
 | Written on a term `t` | Holds when | Applies to |
 | --- | --- | --- |
 | `t == v`, `t != v` | The value equals `v`; `!=` is its negation | A single value or a reference |
-| `t < v`, `t <= v`, `t > v`, `t >= v` | The value is in that range | A single value that is text, a number, a `bigint` or a boolean |
+| `t < v`, `t <= v`, `t > v`, `t >= v` | The value is in that range | A single value that is text, bytes, a number, a `bigint` or a boolean |
 | `t.between(lo, hi)` | `lo <= value <= hi`; either bound may be `None` | The same |
 | `t.is_in(values)` | The value equals one of `values` | A single value or a reference |
 | `t.exists()`, `t.missing()` | The property has a value, or an entry; `missing` is its negation | Any property, and one entry |
-| `t.contains(v)` | Some entry equals `v` | A list or map |
+| `t.contains(v)` | The value contains the same-kind substring `v` | A single or selected text or bytes value |
+| `t.contains(v)` | Some entry equals `v` | A whole list or map |
 | `t.has_key(k)` | There is an entry under key `k` | A list or map |
 | `t[k]`, then any of the first five rows | The entry under key `k` satisfies it | A list or map; the entry is a single value or a reference |
 
