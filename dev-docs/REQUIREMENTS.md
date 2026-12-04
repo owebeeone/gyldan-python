@@ -645,7 +645,8 @@ gyldan-python is gyldan for Python programs. It has two parts:
   epoch. The provider checks the extension against the exact source bindings.
 - **PY-36.** A decorated definition normalizes to a proposal with the
   existing concept identity. The proposal defaults to the name `migration`
-  and validator policy `retain_existing`. The built-in runner supports
+  and validator policy `require_repair`. The deprecated `retain_existing`
+  policy requires an explicit selection. The built-in runner supports
   ordinary attribute access and a separate `migration_view(record)` API
   for typed keys and values.
 - **PY-101.** *Live conversion gate.* A persisted conversion is a new

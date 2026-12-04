@@ -1059,7 +1059,9 @@ def _normalize(handle, proposal):
         for field in definition.properties
     )
     try:
-        policy = ValidatorRetention(proposal.get("validator_policy", "retain_existing"))
+        policy = ValidatorRetention(
+            proposal.get("validator_policy", ValidatorRetention.REQUIRE_REPAIR)
+        )
     except ValueError as error:
         raise NotAcceptable("invalid_migration", "Invalid validator policy") from error
     target = replace(
