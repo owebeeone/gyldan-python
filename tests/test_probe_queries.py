@@ -5,7 +5,7 @@ The backend is Test Py and queries forward the shared typed AST.
 import unittest
 
 from gyldan import KeyMap, ObjectHandle, QueryKey, concept, instance_id, query
-from gyldan_core import HandleEnum
+from gyldan_core import HandleEnum, NotAcceptable, NotThere, PropertyKey
 from gyldan_testing import MemoryStorage
 
 
@@ -403,6 +403,30 @@ class ViewTest(LibraryCase):
         for view in (child, earlier):
             q = query(view.get_class("Book"))
             self.assertEqual(self.titles(q.where(q.title == "Dark")), [])
+
+    def test_mixed_links_keep_exact_object_views_and_merge_to_named_parent(self):
+        root = self.handle
+        frozen = root.create_handle(HandleEnum.COW)
+        root_id = root.get_version().layers[0].handle_uuid
+        frozen_id = frozen.get_version().layers[0].handle_uuid
+        before = root.get_version()
+        with root.transaction():
+            self.dune.pages = 701
+        child = frozen.create_handle(links=((frozen, HandleEnum.COW), (root, HandleEnum.OVERLAY)))
+        self.assertEqual(child.get_parent_ids(), (frozen_id, root_id))
+        self.assertEqual(child.ancestor(path=[frozen_id, root_id]).get_version(), before)
+        with self.assertRaisesRegex(NotThere, "ambiguous_branch"):
+            child.ancestor(root_id)
+        self.assertEqual({b.path for b in child.branches()},
+                         {(), (frozen_id,), (frozen_id, root_id), (root_id,)})
+        with self.assertRaisesRegex(NotAcceptable, "merge_parent_required"):
+            child.merge()
+        book = instance_id(self.dune)
+        with child.transaction():
+            child.get(book).pages = 702
+        child.merge_to_parent({PropertyKey(book, "pages", None)}, parent=root)
+        self.assertEqual(root.get(book).pages, 702)
+        self.assertNotEqual(frozen.get(book).pages, 702)
 
     def test_a_reference_from_another_view_is_refused(self):
         child = self.handle.create_handle(HandleEnum.OVERLAY)

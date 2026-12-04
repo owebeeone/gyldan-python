@@ -568,20 +568,52 @@ class ObjectHandle(_ClassSpace):
         view._migration_runner = self._migration_runner
         return view
 
-    def create_handle(self, mode, *, parents=(), bplus_node_size=14, radix_node_size=32):
+    def ancestor(self, id=None, *, path=None):
+        view = ObjectHandle(self._backend.ancestor(id, path=path))
+        view._migration_runner = self._migration_runner
+        return view
+
+    def branches(self):
+        return self.get_version().branches()
+
+    def get_parent_ids(self):
+        return self._backend.get_parent_ids()
+
+    def create_handle(self, mode=None, *, links=None, parents=(), bplus_node_size=14,
+                      radix_node_size=32):
         reject_migration_reentry()
-        if not isinstance(parents, (tuple, list)) or any(
-            not isinstance(p, ObjectHandle) for p in parents
-        ):
-            raise NotAcceptable("invalid_parents")
-        child = ObjectHandle(
-            self._backend.create_handle(
-                mode, parents=tuple(p._backend for p in parents),
-                bplus_node_size=bplus_node_size, radix_node_size=radix_node_size,
+        layout = dict(bplus_node_size=bplus_node_size, radix_node_size=radix_node_size)
+        if links is not None:
+            if (mode is not None or parents or not isinstance(links, (tuple, list))
+                    or not links or any(not isinstance(link, (tuple, list)) or len(link) != 2
+                                        or not isinstance(link[0], ObjectHandle) for link in links)):
+                raise NotAcceptable("invalid_parents")
+            backend = self._backend.create_handle(
+                links=tuple((parent._backend, link_mode) for parent, link_mode in links), **layout
             )
-        )
+        else:
+            if not isinstance(parents, (tuple, list)) or any(
+                not isinstance(parent, ObjectHandle) for parent in parents
+            ):
+                raise NotAcceptable("invalid_parents")
+            backend = self._backend.create_handle(
+                mode, parents=tuple(parent._backend for parent in parents), **layout
+            )
+        child = ObjectHandle(backend)
         child._migration_runner = self._migration_runner
         return child
+
+    def merge(self, *, parent=None):
+        reject_migration_reentry()
+        if parent is not None and not isinstance(parent, ObjectHandle):
+            raise NotAcceptable("invalid_merge_parent")
+        return self._backend.merge(parent=None if parent is None else parent._backend)
+
+    def merge_to_parent(self, keys, *, parent=None):
+        reject_migration_reentry()
+        if parent is not None and not isinstance(parent, ObjectHandle):
+            raise NotAcceptable("invalid_merge_parent")
+        return self._backend.merge_to_parent(keys, parent=None if parent is None else parent._backend)
 
     def define(self, declaration, *, name=None):
         """Apply a class declaration in the caller's transaction.

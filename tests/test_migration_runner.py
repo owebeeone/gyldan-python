@@ -76,7 +76,7 @@ class Raw:
 
 
 def setup_pair(runner, source):
-    version = Version((LayerChange(uid(1), 1),))
+    version = Version.compose(LayerChange(uid(1), 1))
     concept = uid(2)
     number = PropertyType.NUMBER
     name = descriptor(
