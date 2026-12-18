@@ -34,6 +34,7 @@ _COLLECTION_SHAPES = frozenset({"list", "map", "reference_list", "reference_map"
 _ORDERED_TYPES = frozenset(
     {
         PropertyType.STRING,
+        PropertyType.HANDLE,
         PropertyType.BYTES,
         PropertyType.NUMBER,
         PropertyType.BIGINT,
@@ -199,8 +200,8 @@ class PropertyTerm:
                 return PropertyValue(value, PropertyType.STRING)
             if type(value) is bytes:
                 return PropertyValue(value, PropertyType.BYTES)
-        elif kind is PropertyType.STRING and isinstance(value, str):
-            return PropertyValue(value, kind)
+        elif kind.storage_type is PropertyType.STRING and isinstance(value, str):
+            return PropertyValue(value, PropertyType.STRING)
         elif kind is PropertyType.BYTES and type(value) is bytes:
             return PropertyValue(value, kind)
         elif (
